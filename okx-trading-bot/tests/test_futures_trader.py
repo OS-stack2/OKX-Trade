@@ -95,13 +95,14 @@ class FakeSwap:
                                   "side": side, "posSide": pos_side, "state": "filled",
                                   "accFillSz": str(size), "avgPx": str(price)}
         if opening:
-            self.positions[pos_side] = {"pos": size, "avg": price}
+            self.positions[pos_side] = {"pos": size, "avg": price, "open_ms": self.now_ms}
             return
         p = self.positions.pop(pos_side)
         sign = 1 if pos_side == "long" else -1
         pnl = (price - p["avg"]) * size * CT * sign - price * size * CT * D("0.001")
-        self.history.append({"posSide": pos_side, "mgnMode": "isolated", "type": "2",
-                             "realizedPnl": str(pnl), "closeAvgPx": str(price), "uTime": str(self.now_ms)})
+        self.history.append({"instId": "BTC-USDT-SWAP", "posSide": pos_side, "mgnMode": "isolated", "type": "2",
+                             "realizedPnl": str(pnl), "closeAvgPx": str(price), "closeTotalPos": str(size),
+                             "cTime": str(p["open_ms"]), "uTime": str(self.now_ms)})
 
     def trigger(self, algo_id: str, leg: str) -> None:
         algo = self.algos[algo_id]
@@ -267,6 +268,340 @@ class FuturesTraderTests(unittest.TestCase):
         self.okx.price = D("79623.7")
         self.assertEqual(self.client.get_demo_price(), D("79623.7"))
         self.assertEqual(self.okx.calls[-1][1], "/api/v5/market/ticker")
+
+    # --- settlement: the fixes for issue #96 ---------------------------------------
+
+    def force_settling(self, position, *, flat: bool = True):
+        """Drive the journal to SETTLING the way `_close` does, after the exchange side closed."""
+        if flat:
+            self.okx.positions.pop(position.side, None)
+        self.store.update(position.id, state="SETTLING", closed_at=self.now.isoformat())
+        return self.store.active_position()
+
+    def history_row(self, position, **overrides):
+        row = {"instId": "BTC-USDT-SWAP", "posSide": position.side, "mgnMode": "isolated", "type": "2",
+               "realizedPnl": "11.0", "closeAvgPx": "53167.34", "closeTotalPos": str(position.contracts),
+               "cTime": str(self.okx.now_ms), "uTime": str(self.okx.now_ms)}
+        row.update(overrides)
+        return row
+
+    def test_full_adl_type6_is_settled_and_halts(self) -> None:
+        """Issue #96: type 6 (full ADL) used to be ignored by the history filter; a forced exit
+        must also halt the trader (sticky; no new orders, no auto-resume) and notify the owner."""
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, type="6", realizedPnl="11.814708069",
+                                                  closeAvgPx="53167.34"))
+        report = self.tick(1)
+        self.assertEqual(report.status, "HALTED", report.lines)
+        closed = self.store.closed_positions()[0]
+        self.assertEqual(closed.exit_reason, "ADL")
+        self.assertEqual(closed.pnl_usdt, D("11.81470807"))
+        halted = self.store.get_meta("halted")
+        self.assertIsNotNone(halted)
+        self.assertIn("ADL", halted)
+        self.assertTrue(any("ОСТАНОВКА" in m for m in self.messages))
+
+    def test_full_liquidation_type3_is_settled_and_halts(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, type="3", realizedPnl="-120.5"))
+        report = self.tick(1)
+        self.assertEqual(report.status, "HALTED", report.lines)
+        self.assertEqual(self.store.closed_positions()[0].exit_reason, "LIQUIDATION")
+        self.assertIn("LIQUIDATION", self.store.get_meta("halted"))
+
+    def test_partial_types_1_4_5_are_never_booked_as_the_close(self) -> None:
+        """Partial close / partial liquidation / partial ADL must not settle the full position."""
+        for bad_type in ("1", "4", "5"):
+            with self.subTest(type=bad_type):
+                self.store.set_meta("last_hour", None)    # allow another hourly trigger in this subTest
+                position = self.open_long()
+                self.force_settling(position)
+                self.okx.history.append(self.history_row(position, type=bad_type))
+                self.assertIsNone(self.tick(1))
+                active = self.store.active_position()
+                self.assertEqual(active.state, "SETTLING")
+                self.okx.history.clear()
+                self.store.update(active.id, state="VOID")   # clean up before the next subTest
+
+    def test_unknown_type_is_not_booked(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, type="99"))
+        self.assertIsNone(self.tick(1))
+        self.assertEqual(self.store.active_position().state, "SETTLING")
+
+    def test_wrong_instrument_side_or_mode_is_ignored(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, instId="ETH-USDT-SWAP"))
+        self.okx.history.append(self.history_row(position, posSide="short"))
+        self.okx.history.append(self.history_row(position, mgnMode="cross"))
+        self.assertIsNone(self.tick(1))
+        self.assertEqual(self.store.active_position().state, "SETTLING")
+
+    def test_ambiguous_history_halts_instead_of_guessing(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, type="2"))
+        self.okx.history.append(self.history_row(position, type="6"))
+        report = self.tick(1)
+        self.assertEqual(report.status, "HALTED", report.lines)
+        self.assertEqual(self.store.active_position().state, "SETTLING")
+
+    def test_missing_realized_pnl_halts_no_zero_fallback(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        row = self.history_row(position)
+        del row["realizedPnl"]
+        self.okx.history.append(row)
+        report = self.tick(1)
+        self.assertEqual(report.status, "HALTED", report.lines)
+        self.assertEqual(self.store.closed_positions(), [])
+
+    def test_gross_pnl_field_is_not_used_as_a_fallback(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        row = self.history_row(position)
+        del row["realizedPnl"]
+        row["pnl"] = "999"          # a gross field the fixed code must never substitute
+        self.okx.history.append(row)
+        report = self.tick(1)
+        self.assertEqual(report.status, "HALTED", report.lines)
+        self.assertEqual(self.store.closed_positions(), [])
+
+    def test_nonfinite_realized_pnl_halts(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, realizedPnl="NaN"))
+        report = self.tick(1)
+        self.assertEqual(report.status, "HALTED", report.lines)
+
+    def test_missing_or_zero_close_price_halts_no_fallback(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        row = self.history_row(position)
+        del row["closeAvgPx"]
+        self.okx.history.append(row)
+        self.assertEqual(self.tick(1).status, "HALTED")
+
+    def test_zero_close_price_halts(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, closeAvgPx="0"))
+        self.assertEqual(self.tick(1).status, "HALTED")
+
+    def test_size_mismatch_halts(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, closeTotalPos=str(position.contracts + D("0.01"))))
+        report = self.tick(1)
+        self.assertEqual(report.status, "HALTED", report.lines)
+
+    def test_missing_close_size_halts(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        row = self.history_row(position)
+        del row["closeTotalPos"]
+        self.okx.history.append(row)
+        self.assertEqual(self.tick(1).status, "HALTED")
+
+    def test_close_time_before_open_is_rejected(self) -> None:
+        """A history row that predates the position's own open must never be matched at all."""
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, cTime=str(self.okx.now_ms - 10_000_000),
+                                                  uTime=str(self.okx.now_ms - 10_000_000)))
+        self.assertIsNone(self.tick(1))                 # ignored, not matched — keeps waiting
+        self.assertEqual(self.store.active_position().state, "SETTLING")
+        report = self.tick(11)                          # and eventually times out rather than guess
+        self.assertEqual(report.status, "HALTED", report.lines)
+
+    def test_future_close_time_is_rejected(self) -> None:
+        """A `uTime` far past the first local SETTLING + 60s is not a match — treated as not found
+        yet, same as any other non-match — and eventually times out rather than guess."""
+        position = self.open_long()
+        self.force_settling(position)
+        future_ms = self.okx.now_ms + 10_000_000
+        self.okx.history.append(self.history_row(position, uTime=str(future_ms)))
+        self.assertIsNone(self.tick(1))
+        self.assertEqual(self.store.active_position().state, "SETTLING")
+        report = self.tick(11)
+        self.assertEqual(report.status, "HALTED", report.lines)
+
+    def test_not_flat_yet_waits_before_booking(self) -> None:
+        """The close must be booked only once the exchange shows the position flat."""
+        position = self.open_long()
+        self.force_settling(position, flat=False)      # exchange still shows the position open
+        self.okx.history.append(self.history_row(position, type="2"))
+        self.assertIsNone(self.tick(1))
+        self.assertEqual(self.store.active_position().state, "SETTLING")
+        self.assertEqual(self.store.closed_positions(), [])
+        # it goes flat on the exchange on a later tick, and only then gets booked
+        self.okx.positions.pop(position.side, None)
+        report = self.tick(1)
+        self.assertEqual(report.status, "CLOSED", report.lines)
+
+    def test_settle_timeout_halts_whether_waiting_on_flat_or_on_history(self) -> None:
+        position = self.open_long()
+        self.force_settling(position, flat=False)
+        report = self.tick(11)
+        self.assertEqual(report.status, "HALTED", report.lines)
+
+    def test_repeated_ticks_do_not_rebook_a_settled_close(self) -> None:
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, type="6", realizedPnl="11.814708069"))
+        self.tick(1)
+        self.assertEqual(len(self.store.closed_positions()), 1)
+        for _ in range(3):
+            self.assertIsNone(self.tick(0.2))
+        self.assertEqual(len(self.store.closed_positions()), 1)
+
+    def test_halted_bot_keeps_settling_but_places_no_new_orders(self) -> None:
+        """A forced exit (BOOK_STOP) stays halted; it still drains a SETTLING leftover but opens nothing."""
+        position = self.open_long(margin="100")
+        self.okx.price = D("66000")                 # trips the book stop and halts for good
+        self.tick(0.5)
+        self.assertIn("BOOK_STOP", self.store.get_meta("halted"))
+        self.assertEqual(self.store.closed_positions()[0].exit_reason, "BOOK_STOP")
+        orders_before = len(self.okx.calls)
+        self.analyst.answers.append(long())
+        self.assertIsNone(self.tick(60))             # would have triggered an hourly review if not halted
+        self.assertFalse(resume(self.store, RESUME_PHRASE, self.now))     # book stop is not resumable
+        self.assertFalse(any(call[1] == "/api/v5/trade/order" for call in self.okx.calls[orders_before:]))
+
+    def test_resume_requires_the_exact_phrase(self) -> None:
+        self.okx.fail_algo = True
+        self.analyst.answers.append(long())
+        self.tick()
+        self.assertFalse(resume(self.store, "please let me trade", self.now))
+        self.assertTrue(self.store.get_meta("halted"))
+
+    # --- targeted fixes: forced-exit halt, atomic settle, time-window matching -----
+
+    def test_close_position_is_atomic_and_rejects_stale_duplicate_writes(self) -> None:
+        """A second close on the same row (crash/restart replay or a race) must be a no-op:
+        no PnL overwrite, no second CLOSE event, no change to an already-set halt."""
+        position = self.open_long()
+        self.force_settling(position)
+        ok = self.store.close_position(position.id, now=self.now, closed_at=self.now.isoformat(),
+                                       pnl_usdt=D("10"), exit_reason="SIGNAL", close_detail="first",
+                                       halt_reason=f"{self.now.isoformat()} LIQUIDATION")
+        self.assertTrue(ok)
+        self.assertEqual(self.store.count_events("CLOSE"), 1)
+        self.assertEqual(self.store.count_events("HALT"), 1)
+        halted_after_first = self.store.get_meta("halted")
+        dup = self.store.close_position(position.id, now=self.now, closed_at=self.now.isoformat(),
+                                        pnl_usdt=D("999"), exit_reason="ADL", close_detail="stale duplicate",
+                                        halt_reason=f"{self.now.isoformat()} ADL")
+        self.assertFalse(dup)
+        closed = self.store.closed_positions()[0]
+        self.assertEqual(closed.pnl_usdt, D("10"))
+        self.assertEqual(closed.exit_reason, "SIGNAL")
+        self.assertEqual(self.store.count_events("CLOSE"), 1)
+        self.assertEqual(self.store.count_events("HALT"), 1)
+        self.assertEqual(self.store.get_meta("halted"), halted_after_first)   # not overwritten
+
+    def test_forced_halt_preserves_an_existing_halt_reason(self) -> None:
+        """If the trader is already halted for another reason, a forced ADL/liquidation close
+        must book normally but never overwrite the original halt reason."""
+        position = self.open_long()
+        self.force_settling(position)
+        self.store.set_meta("halted", "2026-01-01T00:00:00+00:00 BOOK_STOP")
+        self.okx.history.append(self.history_row(position, type="6", realizedPnl="11.814708069"))
+        report = self.tick(1)      # halted path settles directly, bypassing _reconcile
+        self.assertEqual(report.status, "CLOSED", report.lines)
+        closed = self.store.closed_positions()[0]
+        self.assertEqual(closed.exit_reason, "ADL")
+        self.assertEqual(self.store.get_meta("halted"), "2026-01-01T00:00:00+00:00 BOOK_STOP")
+        self.assertEqual(self.store.count_events("HALT"), 0)   # no new halt was recorded
+
+    def test_closed_position_window_rejects_a_trade_opened_days_later(self) -> None:
+        """The real client's own matcher: cTime must sit within 60s of our opened_at, and uTime must
+        not run past the first local close + 60s — an unrelated later trade on the same side,
+        same instrument, same margin mode must never be mistaken for this position's close."""
+        opened_at = datetime(2026, 12, 3, 9, 42, 57, 106874, tzinfo=timezone.utc)
+        not_after = datetime(2026, 12, 3, 9, 53, 2, 83271, tzinfo=timezone.utc)   # closed_at + 60s
+        row = {"instId": "BTC-USDT-SWAP", "posSide": "short", "mgnMode": "isolated", "type": "6",
+               "openAvgPx": "54178.9885", "closeAvgPx": "53167.34", "closeTotalPos": "1.2",
+               "realizedPnl": "11.814708069", "cTime": "1796290978167", "uTime": "1796291515773"}
+        self.okx.history.append(row)
+        self.assertEqual(self.client.closed_position("short", opened_at, not_after), row)
+        later = dict(row, cTime=str(int(opened_at.timestamp() * 1000) + 3 * 86_400_000),
+                    uTime=str(int(opened_at.timestamp() * 1000) + 3 * 86_400_000 + 300_000))
+        self.okx.history.append(later)
+        # the delayed, unrelated row must be filtered out — the unique real match still wins
+        self.assertEqual(self.client.closed_position("short", opened_at, not_after), row)
+
+    def test_real_client_exact_replay_halts_and_is_idempotent_on_repeat(self) -> None:
+        """The exact owner-reported ADL replay: short BTC-USDT-SWAP, opened 2026-12-03T09:42:57.106874Z,
+        closed_at 2026-12-03T09:52:02.083271Z, cTime 1796290978167, uTime 1796291515773, type 6 ADL,
+        openAvgPx 54178.9885, closeTotalPos 1.2, closeAvgPx 53167.34, realizedPnl 11.814708069.
+        Replaying the tick twice (as happened on 2026-12-16) must halt exactly once, book exactly
+        once, and never place or cancel a single order/algo on the exchange."""
+        opened_at = datetime.fromisoformat("2026-12-03T09:42:57.106874+00:00")
+        closed_at = datetime.fromisoformat("2026-12-03T09:52:02.083271+00:00")
+        position = self.store.create_opening(side="short", client_id="FT" + "a" * 30,
+                                              contracts=D("1.2"), lever=2, now=opened_at, decision_id=None)
+        self.store.update(position.id, state="OPEN", entry_price=D("54178.9885"), algo_id="A1")
+        self.okx.algos["A1"] = {"algoId": "A1", "instId": "BTC-USDT-SWAP", "state": "canceled",
+                                "posSide": "short", "actualSide": ""}
+        self.store.update(position.id, state="SETTLING", closed_at=closed_at.isoformat())
+        self.okx.history.append({
+            "instId": "BTC-USDT-SWAP", "posSide": "short", "mgnMode": "isolated", "type": "6",
+            "openAvgPx": "54178.9885", "closeAvgPx": "53167.34", "closeTotalPos": "1.2",
+            "realizedPnl": "11.814708069", "cTime": "1796290978167", "uTime": "1796291515773"})
+        self.now = closed_at
+        calls_before = len(self.okx.calls)
+        report = self.trader.step()
+        self.assertIsNotNone(report)
+        self.assertEqual(report.status, "HALTED", report.lines)
+        closed = self.store.closed_positions()[0]
+        self.assertEqual(closed.exit_reason, "ADL")
+        self.assertEqual(closed.pnl_usdt, D("11.81470807"))
+        self.assertIn("ADL", self.store.get_meta("halted"))
+        orders_and_algos = [c for c in self.okx.calls if c[1] in (
+            "/api/v5/trade/order", "/api/v5/trade/order-algo", "/api/v5/trade/cancel-algos")]
+        self.assertEqual(orders_and_algos, [])
+        # replay the tick again (Dec 16, twice): no double booking, no new exchange side effects
+        again = self.trader.step()
+        self.assertIsNone(again)
+        again2 = self.trader.step()
+        self.assertIsNone(again2)
+        self.assertEqual(len(self.store.closed_positions()), 1)
+        self.assertEqual(self.store.count_events("CLOSE"), 1)
+        self.assertEqual(self.store.count_events("HALT"), 1)
+        self.assertEqual([c for c in self.okx.calls if c[1] in (
+            "/api/v5/trade/order", "/api/v5/trade/order-algo", "/api/v5/trade/cancel-algos")], [])
+        self.assertEqual(len(self.okx.calls), calls_before + len(orders_and_algos) +
+                         sum(1 for c in self.okx.calls[calls_before:] if c[1] not in (
+                             "/api/v5/trade/order", "/api/v5/trade/order-algo", "/api/v5/trade/cancel-algos")))
+
+    def test_restart_never_auto_resumes_or_places_new_orders(self) -> None:
+        """A forced halt must survive a process restart: a fresh FuturesTrader/FuturesStore pointed
+        at the same DB file must not auto-clear `halted`, settle anything further, or place orders."""
+        position = self.open_long()
+        self.force_settling(position)
+        self.okx.history.append(self.history_row(position, type="6", realizedPnl="11.814708069"))
+        self.tick(1)
+        self.assertTrue(self.store.get_meta("halted"))
+        calls_before = len(self.okx.calls)
+        restarted_store = FuturesStore(self.store.path)
+        restarted_messages: list[str] = []
+        restarted_analyst = FakeAnalyst()
+        restarted_analyst.answers.append(long())
+        restarted_trader = FuturesTrader(
+            client=self.client, store=restarted_store, settings=FuturesSettings(), analyst=restarted_analyst,
+            instrument=lambda: SwapInstrument(CT, D("0.01"), D("0.01"), D("0.1"), D("100"), "live"),
+            price=lambda: self.okx.price, market_text=lambda _now: "context",
+            notifier=restarted_messages.append, clock=lambda: self.now, sleeper=lambda _s: None)
+        for _ in range(3):
+            self.assertIsNone(restarted_trader.step())
+        self.assertTrue(restarted_store.get_meta("halted"))
+        self.assertFalse(any(c[1] == "/api/v5/trade/order" for c in self.okx.calls[calls_before:]))
+        self.assertEqual(len(self.store.closed_positions()), 1)
 
 
 class HardRuleTests(unittest.TestCase):
