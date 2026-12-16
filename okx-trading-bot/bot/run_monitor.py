@@ -146,15 +146,23 @@ class RunMonitor:
                     "Бот не торгует, пока ошибка не исчезнет; проверьте journalctl.")
         return None
 
-    def _peek_stale(self, name: str, max_age: timedelta, now: datetime) -> str | None:
-        """Compute whether a staleness alert is due, without persisting the
-        `stale_alerted` dedup flag.
+    def _peek_stale(self, name: str, max_age: timedelta, now: datetime) -> tuple[str | None, str | None]:
+        """Compute the staleness alert/problem for `name`, without persisting
+        the `stale_alerted` dedup flag.
 
-        Dedup is only persisted by `confirm_stale`, called once the caller
-        has confirmed the alert was actually delivered. Persisting it here
-        unconditionally (the old behaviour) meant a delivery outage silenced
-        the alarm forever, because the flag was already set even though
-        nobody ever received the message.
+        Returns `(alert_message, problem_detail)`:
+        * `alert_message` — non-None only when a Telegram alert is actually
+          due, i.e. the bot is stale *and* this staleness has not already
+          been confirmed-delivered (`stale_alerted` unset). Dedup is only
+          persisted by `confirm_stale`, called once the caller has confirmed
+          the alert was actually delivered.
+        * `problem_detail` — non-None whenever the bot is *currently* stale,
+          regardless of the `stale_alerted` dedup flag. Callers must use this
+          (not just an empty `alert_message`) to decide whether to report
+          "all healthy": once a staleness alert has been confirmed delivered,
+          `alert_message` goes quiet on later runs even though the bot is
+          still stale, and reporting "all healthy" then would be wrong — the
+          same false-green bug `check_futures_db`/`problem` guards against.
         """
         label = BOTS.get(name, (None, None, name))[2]
         with self._db() as db:
@@ -162,13 +170,15 @@ class RunMonitor:
             reference = row["last_ok"] or row["last_run"]
             if reference is None:
                 db.execute("UPDATE runs SET last_run=? WHERE name=?", (now.isoformat(), name))
-                return None  # first sighting: start the clock
+                return None, None  # first sighting: start the clock
             age = now - datetime.fromisoformat(reference)
-            if age <= max_age or row["stale_alerted"]:
-                return None
+            if age <= max_age:
+                return None, None
+            already_alerted = bool(row["stale_alerted"])
         hours = age.total_seconds() / 3600
-        return (f"{label}: нет ни одного успешного запуска {hours:.1f} ч. Возможно, сервис падает при старте "
-                "или таймер остановлен. Проверьте systemctl status и journalctl.")
+        detail = (f"{label}: нет ни одного успешного запуска {hours:.1f} ч. Возможно, сервис падает при старте "
+                   "или таймер остановлен. Проверьте systemctl status и journalctl.")
+        return (None if already_alerted else detail), detail
 
     def confirm_stale(self, name: str) -> None:
         """Persist the staleness dedup flag for `name`. Call only after the
@@ -226,20 +236,34 @@ def _timer_enabled(timer: str) -> bool:
 
 
 def check_stale(monitor: RunMonitor, now: datetime, send: Callable[[str], object] | None,
-                timer_enabled: Callable[[str], bool] = _timer_enabled) -> list[str]:
+                timer_enabled: Callable[[str], bool] = _timer_enabled) -> tuple[list[str], list[str]]:
+    """Check every enabled-timer bot for staleness.
+
+    Returns `(sent, problems)`, mirroring `check_futures_db`'s contract:
+    * `sent` — alerts actually attempted this cycle (deduped: a staleness
+      already confirmed-delivered is not re-attempted every cycle).
+    * `problems` — the *current* staleness status for every stale bot,
+      independent of dedup. Callers must use `problems`, not just an empty
+      `sent`, to decide whether to report "all healthy": once a bot's
+      staleness alert has been confirmed delivered, `sent` goes quiet on
+      later runs even though the bot is still stale.
+    """
     messages = []
+    problems = []
     for name, (timer, max_age, _label) in BOTS.items():
         if not timer_enabled(timer):
             continue
-        message = monitor._peek_stale(name, max_age, now)
-        if message:
+        alert_message, problem_detail = monitor._peek_stale(name, max_age, now)
+        if problem_detail:
+            problems.append(problem_detail)
+        if alert_message:
             # Reported locally regardless of delivery outcome; the dedup
             # flag is only persisted once delivery is actually confirmed,
             # so an outage (or no sender at all) retries next cycle.
-            messages.append(message)
-            if send is not None and _deliver_with_retry(send, "OKX Demo: " + message):
+            messages.append(alert_message)
+            if send is not None and _deliver_with_retry(send, "OKX Demo: " + alert_message):
                 monitor.confirm_stale(name)
-    return messages
+    return messages, problems
 
 
 def _ro_uri(path: Path) -> str:
@@ -363,7 +387,7 @@ def main() -> int:
         alerter = TelegramAlerter.from_env_file()
         send = alerter.send_text if alerter is not None else None
         now = datetime.now(timezone.utc)
-        messages = check_stale(monitor, now, send)
+        messages, stale_problems = check_stale(monitor, now, send)
         futures_sent, futures_problem = check_futures_db(monitor, now, send)
         messages += futures_sent
     except (OSError, sqlite3.Error, ValueError) as exc:
@@ -371,11 +395,14 @@ def main() -> int:
         return 1
     if messages:
         print("Run monitor: " + "; ".join(messages))
-    elif futures_problem is not None:
-        # The alert for this was already delivered (and deduped) on an
-        # earlier run, but the underlying problem has not cleared — never
-        # report "all healthy" while that is still true.
-        print("Run monitor: " + futures_problem)
+    elif stale_problems or futures_problem is not None:
+        # The alert(s) for these were already delivered (and deduped) on an
+        # earlier run, but the underlying problem(s) have not cleared —
+        # never report "all healthy" while any of them is still true.
+        ongoing = list(stale_problems)
+        if futures_problem is not None:
+            ongoing.append(futures_problem)
+        print("Run monitor: " + "; ".join(ongoing))
     else:
         print("Run monitor: все боты работают")
     return 0

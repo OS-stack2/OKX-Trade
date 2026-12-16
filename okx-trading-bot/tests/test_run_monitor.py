@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 import sqlite3
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -98,22 +99,31 @@ class RunMonitorTests(unittest.TestCase):
         later = NOW + timedelta(hours=1)
         sent: list[str] = []
         enabled = lambda timer: timer == "okx-demo-trader.timer"
-        messages = check_stale(self.monitor, later, _ok_sender(sent), enabled)
+        messages, problems = check_stale(self.monitor, later, _ok_sender(sent), enabled)
         self.assertEqual(len(messages), 1)
+        self.assertEqual(len(problems), 1)
         self.assertIn("EMA Demo-трейдер", sent[0])
-        self.assertEqual(check_stale(self.monitor, later, _ok_sender(sent), enabled), [])
+        deduped_messages, deduped_problems = check_stale(self.monitor, later, _ok_sender(sent), enabled)
+        self.assertEqual(deduped_messages, [])  # no repeat Telegram alert
+        self.assertEqual(len(deduped_problems), 1)  # still stale: must not look healthy
         self.assertIn("снова работает", self.monitor.record("demo-trader", True, later))
 
     def test_never_seen_bot_starts_the_clock_instead_of_alerting(self):
-        self.assertEqual(check_stale(self.monitor, NOW, None, lambda _t: True), [])
-        self.assertEqual(len(check_stale(self.monitor, NOW + timedelta(hours=4), None, lambda _t: True)), len(BOTS))
+        first_messages, first_problems = check_stale(self.monitor, NOW, None, lambda _t: True)
+        self.assertEqual(first_messages, [])
+        self.assertEqual(first_problems, [])
+        later_messages, later_problems = check_stale(
+            self.monitor, NOW + timedelta(hours=4), None, lambda _t: True)
+        self.assertEqual(len(later_messages), len(BOTS))
+        self.assertEqual(len(later_problems), len(BOTS))
 
     def test_stale_alert_retries_failed_delivery_until_it_succeeds(self):
         self.monitor.record("demo-trader", True, NOW)
         later = NOW + timedelta(hours=1)
         sent: list[str] = []
-        messages = check_stale(self.monitor, later, _flaky_sender(sent, fail_times=2), lambda _t: True)
+        messages, problems = check_stale(self.monitor, later, _flaky_sender(sent, fail_times=2), lambda _t: True)
         self.assertEqual(len(messages), 1)
+        self.assertEqual(len(problems), 1)
         self.assertEqual(len(sent), 1, "delivery must succeed after retrying, not be dropped")
 
     def test_stale_alert_survives_total_outage_then_dedups_once_delivered(self):
@@ -125,18 +135,21 @@ class RunMonitorTests(unittest.TestCase):
         sent: list[str] = []
         enabled = lambda timer: timer == "okx-demo-trader.timer"
         for _ in range(3):  # several monitor cycles with a dead transport
-            messages = check_stale(self.monitor, later, _always_fail_sender(sent), enabled)
+            messages, problems = check_stale(self.monitor, later, _always_fail_sender(sent), enabled)
             self.assertEqual(len(messages), 1, "must keep reporting while the outage persists")
+            self.assertEqual(len(problems), 1, "ongoing problem must be reported during the outage too")
         self.assertEqual(sent, [], "nothing was ever confirmed delivered during the outage")
 
         # Transport recovers: must deliver and persist dedup now.
-        messages = check_stale(self.monitor, later, _ok_sender(sent), enabled)
+        messages, problems = check_stale(self.monitor, later, _ok_sender(sent), enabled)
         self.assertEqual(len(messages), 1)
+        self.assertEqual(len(problems), 1)
         self.assertEqual(len(sent), 1)
 
         # Dedup now applies.
-        messages = check_stale(self.monitor, later, _ok_sender(sent), enabled)
+        messages, problems = check_stale(self.monitor, later, _ok_sender(sent), enabled)
         self.assertEqual(messages, [])
+        self.assertEqual(len(problems), 1, "no repeat Telegram alert, but still stale and must not look healthy")
         self.assertEqual(len(sent), 1, "no repeat alert now that delivery was confirmed")
 
     def test_stale_alert_absent_sender_reports_locally_without_false_success(self):
@@ -144,8 +157,9 @@ class RunMonitorTests(unittest.TestCase):
         later = NOW + timedelta(hours=1)
         enabled = lambda timer: timer == "okx-demo-trader.timer"
         for _ in range(3):
-            messages = check_stale(self.monitor, later, None, enabled)
+            messages, problems = check_stale(self.monitor, later, None, enabled)
             self.assertEqual(len(messages), 1)
+            self.assertEqual(len(problems), 1)
 
     def test_futures_db_missing_alerts_once_and_creates_nothing(self):
         missing = Path(self.monitor.path).parent / "does-not-exist.sqlite3"
@@ -432,6 +446,79 @@ class MainIntegrationTests(unittest.TestCase):
         self.assertEqual(code4, 0)
         self.assertIn("все боты работают", out4)
         self.assertEqual(len(self.sent), 2, "steady-state healthy run must not alert again")
+
+    def _run_main_with_timers_enabled(self) -> tuple[int, str]:
+        """Like `_run_main`, but also makes every systemd timer/service look
+        enabled, so the staleness path (which `_run_main` never exercises)
+        actually runs instead of being skipped by `_timer_enabled`."""
+        enabled = subprocess.CompletedProcess(args=[], returncode=0, stdout="enabled\n", stderr="")
+        buf = StringIO()
+        with patch("bot.run_monitor.monitor_path_from_env", return_value=self.monitor_path), \
+             patch("bot.telegram_alerts.TelegramAlerter.from_env_file", return_value=self._fake_alerter_cls()), \
+             patch("bot.futures_trader.futures_state_path_from_env", return_value=self.futures_path), \
+             patch("bot.run_monitor.subprocess.run", return_value=enabled), \
+             redirect_stdout(buf):
+            code = main()
+        return code, buf.getvalue()
+
+    def test_stale_heartbeat_alerts_once_then_still_stale_is_never_all_healthy_then_recovers(self):
+        """Reproduces the exact false-green path: a successful Telegram
+        delivery persists `stale_alerted`, and the *next* main() cycle, with
+        the bot still stale but the futures DB healthy, must keep reporting
+        the ongoing problem instead of printing "все боты работают"."""
+        monitor = RunMonitor(self.monitor_path)
+        fresh = datetime.now(timezone.utc)
+        stale = fresh - timedelta(hours=1)  # well past demo-trader's 30-minute max age
+        for name in BOTS:
+            monitor.record(name, True, stale if name == "demo-trader" else fresh)
+        _make_futures_db(self.futures_path)  # healthy throughout
+
+        code1, out1 = self._run_main_with_timers_enabled()
+        self.assertEqual(code1, 0)
+        self.assertIn("EMA Demo-трейдер", out1)
+        self.assertNotIn("все боты работают", out1)
+        self.assertEqual(len(self.sent), 1, "first stale run must alert exactly once")
+
+        # Second cycle: heartbeat untouched (still stale), futures DB still
+        # healthy, and the alert was already confirmed delivered — the bug
+        # being fixed printed "все боты работают" here.
+        code2, out2 = self._run_main_with_timers_enabled()
+        self.assertEqual(code2, 0)
+        self.assertEqual(len(self.sent), 1, "repeat cycle must not re-alert")
+        self.assertNotIn("все боты работают", out2)
+        self.assertIn("EMA Demo-трейдер", out2)
+
+        # Recovery: the bot runs successfully again.
+        monitor.record("demo-trader", True, datetime.now(timezone.utc))
+        code3, out3 = self._run_main_with_timers_enabled()
+        self.assertEqual(code3, 0)
+        self.assertIn("все боты работают", out3)
+        self.assertEqual(len(self.sent), 1, "recovering staleness alone sends no new Telegram alert")
+
+    def test_simultaneous_stale_heartbeat_and_halted_futures_db(self):
+        """Both an independent-timer staleness problem and a halted futures
+        DB problem can be true at once; both must be reported, deduped
+        independently, and never collapse into "все боты работают"."""
+        monitor = RunMonitor(self.monitor_path)
+        fresh = datetime.now(timezone.utc)
+        stale = fresh - timedelta(hours=1)  # past news-radar's 10-minute max age
+        for name in BOTS:
+            monitor.record(name, True, stale if name == "news-radar" else fresh)
+        _make_futures_db(self.futures_path, halted="BOOK_STOP floor breached")
+
+        code1, out1 = self._run_main_with_timers_enabled()
+        self.assertEqual(code1, 0)
+        self.assertIn("Новостной радар", out1)
+        self.assertIn("HALTED", out1)
+        self.assertNotIn("все боты работают", out1)
+        self.assertEqual(len(self.sent), 2, "two distinct problems, two distinct alerts")
+
+        code2, out2 = self._run_main_with_timers_enabled()
+        self.assertEqual(code2, 0)
+        self.assertEqual(len(self.sent), 2, "both problems already confirmed delivered: no repeat alerts")
+        self.assertNotIn("все боты работают", out2)
+        self.assertIn("Новостной радар", out2)
+        self.assertIn("HALTED", out2)
 
 
 if __name__ == "__main__":
