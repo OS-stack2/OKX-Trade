@@ -34,6 +34,7 @@ from bot.news_trader import (RESUME_PHRASE as NEWS_RESUME_PHRASE, AnalystCases, 
                              NewsTraderSettings, analyst_summary, cached_market,
                              news_trader_state_path_from_env, run_forever as news_run_forever)
 from bot.okx_client import OkxClient, OkxError
+from bot.regime_strategy import parse_confirmed_daily_closes
 from bot.run_monitor import RunMonitor, monitor_path_from_env
 from bot.strategy import StrategyError, evaluate_signal
 from bot.telegram_alerts import TelegramAlerter
@@ -256,12 +257,21 @@ def _futures_command(args: argparse.Namespace) -> int:
         text = "\n".join(context.describe().splitlines()[2:])  # drop the news-timing lines
         return text + (f"\nNews radar brake active (bearish shock): {brake}" if brake else "")
 
+    def daily_closes():
+        # Regime strategy data: public, confirmed daily candles. A public-data failure is a
+        # transient market-data error (OSError) so the trader reports ERROR and retries, never halts.
+        try:
+            return parse_confirmed_daily_closes(public.get_daily_candles(limit=100))
+        except OkxError as exc:
+            raise OSError(f"дневные свечи OKX недоступны: {exc}") from exc
+
     trader = FuturesTrader(client=client, store=store, settings=settings,
                            analyst=FuturesAnalyst(values.get("OKX_DEEPSEEK_API_KEY", "")),
                            instrument=instrument, price=client.get_demo_price,
                            market_text=market_text,
                            feed=NewsFeed(radar_path, store, directions=("bullish", "bearish")),
-                           notifier=alerter.send_text if alerter is not None else None)
+                           notifier=alerter.send_text if alerter is not None else None,
+                           daily_closes=daily_closes)
     if args.futures_close is not None:
         if args.futures_close != FUTURES_CLOSE_PHRASE:
             print("Фьючерс-трейдер: неверная фраза", file=sys.stderr)

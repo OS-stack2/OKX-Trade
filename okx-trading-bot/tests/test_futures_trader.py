@@ -77,9 +77,14 @@ class FakeSwap:
             if self.fail_algo:
                 return {"code": "1", "msg": "", "data": [{"sCode": "51000", "sMsg": "x"}]}
             algo_id = f"A{len(self.algos) + 1}"
-            self.algos[algo_id] = {"algoId": algo_id, "instId": "BTC-USDT-SWAP", "state": "live",
-                                   "posSide": body["posSide"], "sz": body["sz"],
-                                   "tp": D(body["tpTriggerPx"]), "sl": D(body["slTriggerPx"])}
+            algo = {"algoId": algo_id, "instId": "BTC-USDT-SWAP", "state": "live",
+                    "posSide": body["posSide"], "sz": body["sz"], "ordType": body["ordType"]}
+            if body["ordType"] == "conditional":
+                algo["sl"] = D(body["slTriggerPx"])    # stop-loss-only: no take-profit leg
+            else:
+                algo["tp"] = D(body["tpTriggerPx"])
+                algo["sl"] = D(body["slTriggerPx"])
+            self.algos[algo_id] = algo
             return self.ok([{"algoId": algo_id, "sCode": "0"}])
         if method == "GET" and path == "/api/v5/trade/order-algo":
             algo = self.algos[q["algoId"]]
@@ -185,6 +190,21 @@ class FuturesTraderTests(unittest.TestCase):
                       self.okx.calls)
         self.assertIn("Открыт LONG", self.messages[-1])
         self.assertIn("тренд вверх", self.messages[-1])
+
+    def test_ai_entry_uses_oco_with_both_legs_not_stop_only(self) -> None:
+        """The AI path must keep the OCO with a take-profit leg; the regime stop-only
+        conditional algo must never leak into the default (ai) strategy."""
+        self.open_long()
+        posts = [body for m, p, body in self.okx.calls if m == "POST" and p == "/api/v5/trade/order-algo"]
+        self.assertEqual(len(posts), 1)
+        body = posts[0]
+        self.assertEqual(body["ordType"], "oco")
+        self.assertIn("tpTriggerPx", body)
+        self.assertIn("tpOrdPx", body)
+        self.assertIn("slTriggerPx", body)
+        self.assertIn("slOrdPx", body)
+        position = self.store.active_position()
+        self.assertIsNotNone(position.take_price)
 
     def test_loss_at_stop_is_capped_at_five_percent_of_the_book(self) -> None:
         position = self.open_long(margin="100", stop="10", take="20")
