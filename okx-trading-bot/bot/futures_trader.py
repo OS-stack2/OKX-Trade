@@ -58,6 +58,9 @@ PENDING_GRACE = timedelta(minutes=2)
 _CLIENT_ID = re.compile(r"FT[a-f0-9]{30}\Z")
 _EXCHANGE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 ZERO = Decimal(0)
+# positions-history `type`: 2 close-all, 3 full liquidation, 6 ADL (completed) are full closes;
+# 1 partial close, 4 partial liquidation, 5 partial ADL must never be booked as the final close.
+FULL_CLOSE_TYPES = frozenset({"2", "3", "6"})
 
 
 def _dec(value: Any, label: str, *, signed: bool = False) -> Decimal:
@@ -68,6 +71,13 @@ def _dec(value: Any, label: str, *, signed: bool = False) -> Decimal:
     if not number.is_finite() or (not signed and number < 0):
         raise TraderError(f"OKX вернул некорректное поле {label}")
     return number
+
+
+def _ms_int(value: Any) -> int | None:
+    """A strict millisecond timestamp: OKX sends these as decimal-digit strings."""
+    if not isinstance(value, str) or not value.isdigit():
+        return None
+    return int(value)
 
 
 def _floor(value: Decimal, step: Decimal) -> Decimal:
@@ -184,6 +194,18 @@ class FuturesClient(DemoTradeClient):
         if not isinstance(row.get("ordId"), str) or not _EXCHANGE_ID.fullmatch(row["ordId"]):
             raise OrderUncertain("OKX не вернул ordId")
 
+    def place_ioc_limit(self, *, client_id: str, side: str, pos_side: str,
+                        contracts: Decimal, limit_price: Decimal) -> None:
+        if (not _CLIENT_ID.fullmatch(client_id) or side not in ("buy", "sell")
+                or pos_side not in ("long", "short") or contracts <= 0 or limit_price <= 0):
+            raise DemoError("Некорректные параметры ордера")
+        row = self._post(self._PLACE_ORDER, {
+            "instId": INST, "tdMode": "isolated", "clOrdId": client_id, "side": side,
+            "posSide": pos_side, "ordType": "ioc", "px": format(limit_price, "f"),
+            "sz": format(contracts, "f")})
+        if not isinstance(row.get("ordId"), str) or not _EXCHANGE_ID.fullmatch(row["ordId"]):
+            raise OrderUncertain("OKX не вернул ordId")
+
     def get_swap_order(self, client_id: str) -> SwapOrder | None:
         try:
             rows = self._get(self._ORDER_INFO, {"instId": INST, "clOrdId": client_id})
@@ -242,12 +264,28 @@ class FuturesClient(DemoTradeClient):
                                  _dec(liq, "liqPx") if liq else None)
         return found
 
-    def closed_position(self, pos_side: str, since: datetime) -> dict[str, Any] | None:
-        """The first full close of this side after `since` (fees and funding are inside realizedPnl)."""
+    def closed_position(self, pos_side: str, opened_at: datetime, not_after: datetime) -> dict[str, Any] | None:
+        """The unique full close of this side whose own open time (`cTime`) is within 60s of our
+        local `opened_at` and whose close time (`uTime`) falls in [`opened_at`, `not_after`].
+        `not_after` must be the first local SETTLING timestamp (+ a small clock-skew margin), never
+        the current wall clock, or an unrelated trade opened/closed days later during a fast replay
+        can slip through just because it is still "in the past" relative to a fast-forwarded `now`."""
         rows = self._get(self._POS_HISTORY, {"instType": "SWAP", "instId": INST, "limit": "20"})
-        matches = [r for r in rows if r.get("posSide") == pos_side and r.get("mgnMode") == "isolated"
-                   and str(r.get("type")) in ("2", "3", "5") and int(r.get("uTime") or 0) >= _ms(since)]
-        return min(matches, key=lambda r: int(r["uTime"])) if matches else None
+        open_ms, until_ms = _ms(opened_at), _ms(not_after)
+        matches = []
+        for row in rows:
+            if (row.get("instId") != INST or row.get("posSide") != pos_side
+                    or row.get("mgnMode") != "isolated" or str(row.get("type")) not in FULL_CLOSE_TYPES):
+                continue
+            c_ms, u_ms = _ms_int(row.get("cTime")), _ms_int(row.get("uTime"))
+            if c_ms is None or u_ms is None:
+                continue
+            if abs(c_ms - open_ms) > 60_000 or not (open_ms <= u_ms <= until_ms):
+                continue
+            matches.append(row)
+        if len(matches) > 1:
+            raise TraderError("В истории OKX несколько закрытий позиции — результат неоднозначен")
+        return matches[0] if matches else None
 
 
 # --- journal ----------------------------------------------------------------------
@@ -273,40 +311,84 @@ class FuturesPosition:
 
 
 class FuturesStore:
+    # Bounded busy-only retry for the one-time cold-start setup below: multiple
+    # FuturesStore instances (separate threads/processes) can race to create the
+    # same brand-new SQLite file, and the journal_mode switch to WAL can report
+    # SQLITE_BUSY immediately rather than honoring busy_timeout. This never masks
+    # any other failure: only "database is locked/busy" is retried, and only here.
+    _SETUP_RETRIES = 20
+    _SETUP_RETRY_SLEEP_S = 0.05
+
     def __init__(self, path: Path = DEFAULT_STATE_PATH) -> None:
         self.path = path
+        self._setup_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        # Belt-and-braces with the connect()-level timeout above: busy_timeout
+        # makes SQLite itself wait/retry internally before BEGIN IMMEDIATE raises.
+        db.execute("PRAGMA busy_timeout=5000")
+        return db
+
+    def _setup_db(self) -> None:
+        """One-time (per FuturesStore instance) WAL mode + schema setup, kept off the
+        per-transaction path in `_db()`. Running `PRAGMA journal_mode=WAL` and the
+        `CREATE TABLE IF NOT EXISTS` schema on every transaction made concurrent
+        callers (background step() vs a concurrent close_now()/resume(), or a second
+        process) collide: the WAL switch needs a brief exclusive lock and used to raise
+        `database is locked` immediately instead of waiting out `busy_timeout`. Doing it
+        once, here, means ordinary `_db()` transactions never touch WAL/schema DDL."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        last_exc: sqlite3.OperationalError | None = None
+        for _ in range(self._SETUP_RETRIES):
+            try:
+                with closing(self._connect()) as db:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        db.execute("CREATE TABLE IF NOT EXISTS meta "
+                                   "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                        db.execute("""CREATE TABLE IF NOT EXISTS positions (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL, side TEXT NOT NULL,
+                            open_client_id TEXT NOT NULL UNIQUE, close_client_id TEXT, contracts TEXT NOT NULL,
+                            lever INTEGER NOT NULL, entry_price TEXT, stop_price TEXT, take_price TEXT,
+                            algo_id TEXT, opened_at TEXT NOT NULL, closed_at TEXT, pnl_usdt TEXT,
+                            exit_reason TEXT, decision_id INTEGER)""")
+                        db.execute("""CREATE TABLE IF NOT EXISTS decisions (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, trigger TEXT NOT NULL,
+                            action TEXT NOT NULL, confidence INTEGER NOT NULL, price TEXT NOT NULL,
+                            detail TEXT NOT NULL)""")
+                        db.execute("""CREATE TABLE IF NOT EXISTS events (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL,
+                            detail TEXT NOT NULL)""")
+                        db.execute("COMMIT")
+                    except BaseException:
+                        db.execute("ROLLBACK")
+                        raise
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise
+                last_exc = exc
+                time.sleep(self._SETUP_RETRY_SLEEP_S)
+        assert last_exc is not None
+        raise last_exc
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path, timeout=5, isolation_level=None)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA journal_mode=WAL")
+        with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                db.execute("""CREATE TABLE IF NOT EXISTS positions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL, side TEXT NOT NULL,
-                    open_client_id TEXT NOT NULL UNIQUE, close_client_id TEXT, contracts TEXT NOT NULL,
-                    lever INTEGER NOT NULL, entry_price TEXT, stop_price TEXT, take_price TEXT, algo_id TEXT,
-                    opened_at TEXT NOT NULL, closed_at TEXT, pnl_usdt TEXT, exit_reason TEXT,
-                    decision_id INTEGER)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS decisions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, trigger TEXT NOT NULL,
-                    action TEXT NOT NULL, confidence INTEGER NOT NULL, price TEXT NOT NULL,
-                    detail TEXT NOT NULL)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL,
-                    detail TEXT NOT NULL)""")
                 yield db
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
 
     # meta (also the NewsFeed cursor interface)
     def get_meta(self, key: str) -> str | None:
@@ -381,6 +463,65 @@ class FuturesStore:
             db.execute(f"UPDATE positions SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?",
                        (*values, position_id))
 
+    def close_position(self, position_id: int, *, now: datetime, closed_at: str, pnl_usdt: Decimal,
+                       exit_reason: str, close_detail: str, halt_reason: str | None = None) -> bool:
+        """Atomically move SETTLING -> CLOSED, log the close event and, when `halt_reason` is given,
+        set a persistent halt (unless one is already set — an existing halt is never overwritten).
+        Returns False without touching anything when the row is no longer SETTLING: a repeated tick,
+        a crash/restart replay or a race must never double-book PnL or double-fire the close event."""
+        with self._db() as db:
+            cursor = db.execute(
+                "UPDATE positions SET state='CLOSED', closed_at=?, pnl_usdt=?, exit_reason=? "
+                "WHERE id=? AND state='SETTLING'",
+                (closed_at, format(pnl_usdt, "f"), exit_reason, position_id))
+            if cursor.rowcount != 1:
+                return False
+            db.execute("INSERT INTO events(at, kind, detail) VALUES(?, 'CLOSE', ?)",
+                      (now.isoformat(), close_detail))
+            if halt_reason is not None:
+                existing = db.execute("SELECT value FROM meta WHERE key='halted'").fetchone()
+                if existing is None:
+                    db.execute("INSERT INTO meta(key, value) VALUES('halted', ?) "
+                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (halt_reason,))
+                    db.execute("INSERT INTO events(at, kind, detail) VALUES(?, 'HALT', ?)",
+                              (now.isoformat(), halt_reason))
+            return True
+
+    def record_halt(self, now: datetime, reason: str) -> None:
+        """Atomically check-and-set the persistent halt, then always log its own HALT event, in a
+        single transaction. Mirrors `persist_book_stop`'s atomicity, closing the TOCTOU window
+        between `get_meta('halted')` and `set_meta('halted', ...)` that a background `step()` and
+        a concurrent owner-requested `close_now()` (separate CLI invocation, same SQLite file)
+        could otherwise race through. An existing halt — of any kind — is never overwritten: once
+        set, the first recorded reason stays forever; this call still logs its own HALT event and
+        notifies even when it lost the race, so the attempt is never silently dropped."""
+        halt_reason = f"{now.isoformat()} {reason}"
+        with self._db() as db:
+            existing = db.execute("SELECT value FROM meta WHERE key='halted'").fetchone()
+            if existing is None:
+                db.execute("INSERT INTO meta(key, value) VALUES('halted', ?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (halt_reason,))
+            db.execute("INSERT INTO events(at, kind, detail) VALUES(?, 'HALT', ?)",
+                      (now.isoformat(), reason))
+
+    def persist_book_stop(self, now: datetime, triggering_equity: Decimal) -> bool:
+        """Atomically record the non-resumable BOOK_STOP halt and its event, BEFORE any exchange
+        action (the forced close) is attempted, so the breach survives a crash mid-close. An
+        existing halt — of any kind — is never overwritten: once set, the first recorded reason
+        stays forever. Returns True only when this call is the one that actually set `halted`."""
+        halt_reason = f"{now.isoformat()} BOOK_STOP"
+        with self._db() as db:
+            existing = db.execute("SELECT value FROM meta WHERE key='halted'").fetchone()
+            persisted = existing is None
+            if persisted:
+                db.execute("INSERT INTO meta(key, value) VALUES('halted', ?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (halt_reason,))
+                db.execute("INSERT INTO events(at, kind, detail) VALUES(?, 'HALT', ?)",
+                          (now.isoformat(), halt_reason))
+            db.execute("INSERT INTO events(at, kind, detail) VALUES(?, 'BOOK_STOP', ?)",
+                      (now.isoformat(), f"equity {triggering_equity:.2f}"))
+        return persisted
+
     def add_decision(self, *, now: datetime, trigger: str, action: str, confidence: int,
                      price: Decimal, detail: dict[str, Any]) -> int:
         with self._db() as db:
@@ -413,7 +554,8 @@ class FuturesSettings:
     budget_usdt: Decimal = Decimal("1000")
     max_lever: int = 3
     book_stop_pct: Decimal = Decimal("0.5")            # halt when the book falls by this share
-    max_loss_at_stop_pct: Decimal = Decimal("0.25")    # of the book, per trade, incl. fees
+    max_loss_at_stop_pct: Decimal = Decimal("0.05")    # of the book, per trade, incl. fees
+    max_entry_slippage_pct: Decimal = Decimal("0.005") # IOC limit cap on entry (0.5%)
     max_entries_per_day: int = 6
     min_confidence: int = 50
     decision_minute: int = 2                           # hourly review at HH:02 UTC
@@ -432,11 +574,16 @@ class FuturesSettings:
             budget = Decimal(values.get("OKX_FUTURES_BUDGET_USDT", "1000"))
             lever = int(values.get("OKX_FUTURES_MAX_LEVER", "3"))
             stop = Decimal(values.get("OKX_FUTURES_BOOK_STOP_PCT", "0.5"))
+            max_loss = Decimal(values.get("OKX_FUTURES_MAX_LOSS_PCT", "0.05"))
+            max_slip = Decimal(values.get("OKX_FUTURES_MAX_SLIPPAGE_PCT", "0.005"))
         except (InvalidOperation, ValueError) as exc:
             raise ConfigError("Некорректные настройки OKX_FUTURES_*") from exc
-        if not (100 <= budget <= 100_000 and 1 <= lever <= 5 and Decimal("0.1") <= stop <= Decimal("0.9")):
-            raise ConfigError("OKX_FUTURES_*: бюджет 100..100000, плечо 1..5, стоп книги 0.1..0.9")
-        return cls(budget_usdt=budget, max_lever=lever, book_stop_pct=stop)
+        if not (100 <= budget <= 100_000 and 1 <= lever <= 5 and Decimal("0.1") <= stop <= Decimal("0.9")
+                and Decimal("0.005") <= max_loss <= Decimal("0.25")
+                and Decimal("0.0005") <= max_slip <= Decimal("0.05")):
+            raise ConfigError("OKX_FUTURES_*: бюджет 100..100000, плечо 1..5, стоп книги 0.1..0.9, риск 0.005..0.25, проскальзывание 0.0005..0.05")
+        return cls(budget_usdt=budget, max_lever=lever, book_stop_pct=stop,
+                   max_loss_at_stop_pct=max_loss, max_entry_slippage_pct=max_slip)
 
 
 # --- decision -----------------------------------------------------------------------
@@ -608,9 +755,15 @@ class FuturesTrader:
         return FuturesReport(status, tuple(self._lines))
 
     def _halt(self, reason: str) -> FuturesReport:
+        """Record a halt. A halt already on record — in particular a non-resumable BOOK_STOP set
+        by `_reconcile` before it ever attempted the forced close — is never overwritten here: a
+        later, unrelated failure (including an owner-requested manual close that then fails) only
+        logs its own HALT event and notifies, it must not replace the original reason. The
+        check-and-set itself is atomic (`record_halt`, one transaction) so a background `step()`
+        and a concurrent manual `close_now()` can never both observe no-halt and race to each set
+        their own reason — whichever commits first is the one that is kept, always."""
         now = self.clock()
-        self.store.set_meta("halted", f"{now.isoformat()} {reason}")
-        self.store.event(now, "HALT", reason)
+        self.store.record_halt(now, reason)
         self._notify(f"ОСТАНОВКА. {reason}. Новые сделки запрещены до ручной проверки и команды "
                      f"--futures-resume.")
         self._say(f"HALTED: {reason}")
@@ -668,16 +821,39 @@ class FuturesTrader:
             return self._report("ERROR")
 
     def _settle_after_halt(self) -> FuturesReport | None:
-        """A stopped bot still books a position the exchange has already closed."""
+        """A halted bot still reconciles read-only: it may confirm a SETTLING position the
+        exchange already settled, or a CLOSING position whose original close order the exchange
+        confirms terminal and fully filled. It never places or cancels an order/algo while halted,
+        never guesses on a partial/pending/ambiguous result, and never clears the halt itself."""
         try:
             position = self.store.active_position()
             now = self.clock()
-            if position is None or position.state != "SETTLING" or now < self._next_reconcile:
+            if position is None or now < self._next_reconcile:
                 return None
             self._next_reconcile = now + RECONCILE_EVERY
+            if position.state == "CLOSING":
+                return self._reconcile_closing_readonly(position, now)
+            if position.state != "SETTLING":
+                return None    # OPENING/OPEN while halted: exposure unresolved, nothing safe to do
             return self._report("CLOSED") if self._settle(position, now) else None
         except (TraderError, DemoError, OSError):
             return None
+
+    def _reconcile_closing_readonly(self, position: FuturesPosition, now: datetime) -> FuturesReport | None:
+        """Read-only promotion of a halted CLOSING row: only once the exchange confirms the
+        original close order is terminal, filled in full, AND matches this position's own side/
+        posSide does it move to SETTLING and then through the normal, read-only settlement (flat
+        + unique matching history). No order or algo is ever placed or cancelled here."""
+        assert position.close_client_id is not None
+        order = self.client.get_swap_order(position.close_client_id)
+        expected_side = self._close_side(position.side)
+        if (order is None or not order.terminal or order.filled != position.contracts
+                or order.side != expected_side or order.pos_side != position.side):
+            return None     # unconfirmed, partial, mismatched or still pending — stay CLOSING, stay halted
+        self.store.update(position.id, state="SETTLING", closed_at=now.isoformat())
+        fresh = self.store.active_position()
+        assert fresh is not None
+        return self._report("CLOSED") if self._settle(fresh, now) else None
 
     def _hourly_trigger(self, now: datetime) -> Trigger | None:
         key = now.strftime("%Y-%m-%dT%H")
@@ -755,8 +931,11 @@ class FuturesTrader:
             return self._report(status)
         if decision.action == CLOSE and position is not None:
             self._notify(header + "\nЗакрываю позицию.")
-            self._close(position, "SIGNAL")
-            return self._report("CLOSED")
+            settled = self._close(position, "SIGNAL")
+            if not settled:
+                self._say("Закрытие отправлено или уже выполнено биржей; результат будет "
+                          "подтверждён на следующей сверке")
+            return self._report("CLOSED" if settled else "HOLD")
         if trigger.kind == "NEWS" or raw.action != decision.action:
             self._notify(header)
         return self._report("HOLD")
@@ -802,10 +981,14 @@ class FuturesTrader:
         client_id = "FT" + uuid4().hex[:30]
         position = self.store.create_opening(side=side, client_id=client_id, contracts=contracts, lever=lever,
                                              now=now, decision_id=decision_id)
-        self.store.event(now, "OPEN_SENT", f"{client_id} {side} {contracts} {lever}x")
+        if side == "long":
+            limit_price = _tick(price * (1 + self.settings.max_entry_slippage_pct), instrument.tick, ROUND_UP)
+        else:
+            limit_price = _tick(price * (1 - self.settings.max_entry_slippage_pct), instrument.tick, ROUND_DOWN)
+        self.store.event(now, "OPEN_SENT", f"{client_id} {side} {contracts} {lever}x ioc@{limit_price}")
         try:
-            self.client.place_market(client_id=client_id, side="buy" if side == "long" else "sell",
-                                     pos_side=side, contracts=contracts)
+            self.client.place_ioc_limit(client_id=client_id, side="buy" if side == "long" else "sell",
+                                        pos_side=side, contracts=contracts, limit_price=limit_price)
         except DemoApiCodeError as exc:
             self.store.update(position.id, state="VOID", exit_reason=f"REJECTED {exc.code}")
             self._say(f"Вход отклонён OKX (код {exc.code})")
@@ -813,8 +996,10 @@ class FuturesTrader:
             return "HOLD"
         order = self._wait(client_id)
         if order is None or not order.terminal:
-            raise TraderError("Рыночный вход не подтвердился вовремя")
+            raise TraderError("IOC-вход не подтвердился вовремя")
         opened = self._protect(position, order, decision.stop_loss_pct, decision.take_profit_pct)
+        if not opened:
+            self._notify(header + f"\nВход отменён: цена ушла за лимит проскальзывания ({limit_price}).")
         if opened:
             fresh = self.store.active_position()
             assert fresh is not None
@@ -846,53 +1031,93 @@ class FuturesTrader:
             if algo.state not in ("live", "pause"):
                 raise TraderError(f"OCO не активен ({algo.state})")
         except (DemoError, TraderError) as exc:
-            self._emergency_close(position.id)
-            raise TraderError(f"Защита SL/TP не установлена ({exc}); позиция закрыта по рынку") from None
+            confirmed = self._emergency_close(position.id)
+            if confirmed:
+                raise TraderError(
+                    f"Защита SL/TP не установлена ({exc}); аварийный ордер закрытия исполнен в "
+                    f"полном объёме на своей стороне — фактическая плоская позиция будет "
+                    f"подтверждена по истории биржи на следующей сверке") from None
+            raise TraderError(
+                f"Защита SL/TP не установлена ({exc}); аварийное закрытие НЕ подтверждено — "
+                f"позиция может оставаться открытой и без защиты") from None
         self.store.update(position.id, state="OPEN", algo_id=algo_id)
         self.store.event(self.clock(), "OPEN", f"{position.side} {order.filled} @ {order.avg_price} "
                                                f"SL {stop} TP {take} algo {algo_id}")
         self._say(f"ОТКРЫТ {position.side.upper()} {order.filled} контр. по {order.avg_price}; SL {stop}, TP {take}")
         return True
 
-    def _emergency_close(self, position_id: int) -> None:
+    def _emergency_close(self, position_id: int) -> bool:
+        """Best-effort market close after entry/protection failed. Returns True only once the
+        exchange confirms the close order is terminal and filled in full; a caller must never
+        claim the position is closed on a False result — it stays CLOSING, unconfirmed.
+        A DemoError/OSError at placement OR while polling the result (timeout, lost response)
+        is equally inconclusive: either way the position stays CLOSING for the next reconcile."""
         position = self.store.active_position()
         if position is None or position.id != position_id:
-            return
+            return False
         close_id = "FT" + uuid4().hex[:30]
         self.store.update(position.id, state="CLOSING", close_client_id=close_id, exit_reason="EMERGENCY")
         try:
             self.client.place_market(client_id=close_id, side=self._close_side(position.side),
                                      pos_side=position.side, contracts=position.contracts)
-            self._wait(close_id)
-        except DemoError:
-            pass  # stays CLOSING; the HALT that follows makes the owner check
+            order = self._wait(close_id)
+        except (DemoError, OSError):
+            return False   # order may never have reached the exchange, or its outcome is unknown
+        expected_side = self._close_side(position.side)
+        return (order is not None and order.terminal and order.filled == position.contracts
+                and order.side == expected_side and order.pos_side == position.side)
 
     # --- exit ---------------------------------------------------------------------
-    def _close(self, position: FuturesPosition, reason: str) -> None:
+    def _close(self, position: FuturesPosition, reason: str) -> bool:
+        """Cancel the protective OCO and close at market. Returns True only once the exchange
+        confirms the position flat and the close is fully booked (settled) — a False result
+        (order filled but not yet booked, or the algo state unconfirmed) must never be reported
+        to the owner as closed/flat, only as 'order sent/filled, settlement pending'."""
         assert position.algo_id is not None
         try:
-            self.client.cancel_swap_algo(position.algo_id)
-        except DemoApiCodeError:
-            pass  # may have just triggered; the state below decides
-        algo = self.client.get_swap_algo(position.algo_id)
+            try:
+                self.client.cancel_swap_algo(position.algo_id)
+            except DemoApiCodeError:
+                pass  # may have just triggered; the state below decides
+            algo = self.client.get_swap_algo(position.algo_id)
+        except (DemoError, OSError) as exc:
+            # cancellation/state of the protective OCO is now unknown: it may be live, cancelled
+            # or triggered — never guess and never place a close order on top of that uncertainty
+            raise TraderError(
+                f"Не удалось подтвердить отмену OCO перед закрытием ({exc}); "
+                f"состояние защиты неизвестно") from None
         if algo.state == "effective":
             self._say("OCO сработал одновременно с решением закрыть; сверка на следующем тике")
             self.store.update(position.id, state="SETTLING", closed_at=self.clock().isoformat())
-            return
+            return False
         if algo.state != "canceled":
             raise TraderError(f"Не удалось снять OCO перед закрытием ({algo.state})")
         close_id = "FT" + uuid4().hex[:30]
         self.store.update(position.id, state="CLOSING", close_client_id=close_id, exit_reason=reason)
         self.store.event(self.clock(), "CLOSE_SENT", f"{close_id} {reason}")
-        self.client.place_market(client_id=close_id, side=self._close_side(position.side),
-                                 pos_side=position.side, contracts=position.contracts)
-        order = self._wait(close_id)
+        try:
+            self.client.place_market(client_id=close_id, side=self._close_side(position.side),
+                                     pos_side=position.side, contracts=position.contracts)
+            order = self._wait(close_id)
+        except (DemoError, OSError) as exc:
+            # the protective OCO is already cancelled by this point: an unconfirmed close order
+            # (lost response, timeout, OSError) must never be reported as a plain ERROR — it
+            # leaves the position exposed with no SL/TP
+            raise TraderError(
+                f"OCO снят, но ордер закрытия не подтверждён ({exc}); "
+                f"позиция может остаться без защиты") from None
         if order is None or not order.terminal or order.filled != position.contracts:
             raise TraderError("Рыночное закрытие не подтвердилось полностью")
+        expected_side = self._close_side(position.side)
+        if order.side != expected_side or order.pos_side != position.side:
+            raise TraderError(
+                f"Ордер закрытия не соответствует позиции (side={order.side}/{order.pos_side}, "
+                f"ожидалось {expected_side}/{position.side})")
         self.store.update(position.id, state="SETTLING", closed_at=self.clock().isoformat())
         fresh = self.store.active_position()
-        if fresh is not None:
-            self._settle(fresh, self.clock())
+        if fresh is None:
+            return False
+        return self._settle(fresh, self.clock())
 
     def close_now(self) -> FuturesReport:
         """Owner-requested exit at market."""
@@ -906,13 +1131,16 @@ class FuturesTrader:
                 return self._report("HOLD")
             if position.state != "OPEN":
                 raise TraderError(f"Позиция в состоянии {position.state}; закрыть вручную нельзя")
-            self._close(position, "MANUAL")
-            return self._report("CLOSED")
+            settled = self._close(position, "MANUAL")
+            if not settled:
+                self._say("Закрытие отправлено или уже выполнено биржей; результат будет "
+                          "подтверждён на следующей сверке")
+            return self._report("CLOSED" if settled else "HOLD")
         except TraderError as exc:
             return self._halt(str(exc))
         except OrderUncertain as exc:
             return self._halt(f"Неопределённый результат торгового запроса: {exc}")
-        except DemoError as exc:
+        except (DemoError, OSError) as exc:
             self._say(f"Закрытие не выполнено: {exc}")
             return self._report("ERROR")
 
@@ -942,6 +1170,12 @@ class FuturesTrader:
             order = self.client.get_swap_order(position.close_client_id)
             if order is None or not order.terminal:
                 raise TraderError("Состояние закрытия позиции неизвестно")
+            expected_side = self._close_side(position.side)
+            if (order.filled != position.contracts or order.side != expected_side
+                    or order.pos_side != position.side):
+                raise TraderError(
+                    f"Ордер закрытия подтверждён частично или не соответствует позиции "
+                    f"(заполнено {order.filled} из {position.contracts})")
             self.store.update(position.id, state="SETTLING", closed_at=now.isoformat())
             position = self.store.active_position()
             assert position is not None
@@ -961,53 +1195,151 @@ class FuturesTrader:
         if algo.state not in ("live", "pause", "effective"):
             raise TraderError(f"Защитный OCO в состоянии {algo.state}; позиция может быть без защиты")
         if algo.state in ("live", "pause") and self.equity() + live.upl <= self.book_floor():
-            self._close(position, "BOOK_STOP")
-            self.store.set_meta("halted", f"{now.isoformat()} BOOK_STOP")
-            self.store.event(now, "BOOK_STOP", f"equity {self.equity():.2f}")
-            self._notify(f"СТОП КНИГИ: капитал упал до {self.equity():.2f} USDT (порог {self.book_floor():.0f}). "
-                         f"Позиция закрыта, эксперимент остановлен.")
-            self._say("СТОП КНИГИ: позиция закрыта, торговля остановлена")
-            return True
+            triggering_equity = self.equity() + live.upl    # the actual number that tripped the stop
+            now_halt = self.clock()
+            # Persist the non-resumable halt and its event BEFORE the first exchange action below
+            # (the forced close). If persistence itself fails, stop here — surface the error and
+            # retry on the next tick — rather than act on the exchange with no durable record of
+            # the breach. Once persisted, even a crash mid-_close (not just a caught TraderError)
+            # leaves BOOK_STOP in place after a restart, and no later failure here or in a manual
+            # close (see `_halt`) may overwrite it.
+            self.store.persist_book_stop(now_halt, triggering_equity)
+            try:
+                closed = self._close(position, "BOOK_STOP")
+            except TraderError as exc:
+                closed = False
+                self._say(f"СТОП КНИГИ: закрытие не подтверждено ({exc})")
+            if closed:
+                self._notify(f"СТОП КНИГИ: капитал упал до {triggering_equity:.2f} USDT "
+                             f"(порог {self.book_floor():.0f}). Позиция закрыта, эксперимент остановлен.")
+                self._say("СТОП КНИГИ: позиция закрыта, торговля остановлена")
+            else:
+                self._notify(f"СТОП КНИГИ: капитал упал до {triggering_equity:.2f} USDT "
+                             f"(порог {self.book_floor():.0f}). Закрытие ещё не подтверждено как "
+                             f"полностью выполненное; торговля остановлена без возможности возобновления.")
+                self._say("СТОП КНИГИ: закрытие не подтверждено, торговля остановлена до проверки")
+            return closed
         return False
 
     def _settle(self, position: FuturesPosition, now: datetime) -> bool:
-        row = self.client.closed_position(position.side, datetime.fromisoformat(position.opened_at))
+        opened_at = datetime.fromisoformat(position.opened_at)
+        started = datetime.fromisoformat(position.closed_at or now.isoformat())
+        live = self.client.get_position(position.side)
+        if live is not None:
+            if now - started > SETTLE_TIMEOUT:
+                raise TraderError("Биржа показывает всё ещё открытую позицию при расчёте закрытия")
+            return False
+        # `started` (the first local SETTLING timestamp), not `now`, bounds the exchange's close time:
+        # `now` keeps advancing on every retry/replay tick and would let an unrelated trade opened or
+        # closed days later slip through just because it still lies in the past relative to `now`.
+        row = self.client.closed_position(position.side, opened_at, started + timedelta(seconds=60))
         if row is None:
-            started = datetime.fromisoformat(position.closed_at or now.isoformat())
             if now - started > SETTLE_TIMEOUT:
                 raise TraderError("Закрытая позиция не появилась в истории OKX")
             return False
-        pnl = _dec(row.get("realizedPnl") or row.get("pnl") or "0", "realizedPnl", signed=True)
-        close_px = _dec(row.get("closeAvgPx") or "0", "closeAvgPx")
+        c_ms, u_ms = _ms_int(row.get("cTime")), _ms_int(row.get("uTime"))
+        if c_ms is None or u_ms is None:
+            raise TraderError("OKX вернул закрытие с некорректным временем")
+        raw_open_px = row.get("openAvgPx")
+        if raw_open_px is not None and position.entry_price is not None:
+            open_px = _dec(raw_open_px, "openAvgPx")
+            if open_px != position.entry_price:
+                raise TraderError(f"Цена входа в истории OKX {open_px} не совпадает с {position.entry_price}")
+        raw_close_size = row.get("closeTotalPos")
+        if raw_close_size is None:
+            raise TraderError("OKX не вернул размер закрытой позиции")
+        close_size = _dec(raw_close_size, "closeTotalPos")
+        if close_size != position.contracts:
+            raise TraderError(f"Размер закрытия {close_size} не совпадает с позицией {position.contracts}")
+        raw_pnl = row.get("realizedPnl")
+        if raw_pnl is None:
+            raise TraderError("OKX не вернул realizedPnl закрытой позиции")
+        pnl = _dec(raw_pnl, "realizedPnl", signed=True)
+        raw_close_px = row.get("closeAvgPx")
+        if raw_close_px is None:
+            raise TraderError("OKX не вернул цену закрытия")
+        close_px = _dec(raw_close_px, "closeAvgPx")
+        if close_px <= 0:
+            raise TraderError("OKX вернул некорректную цену закрытия")
         reason = position.exit_reason
-        if str(row.get("type")) in ("3", "5"):
-            reason = "LIQUIDATION" if str(row.get("type")) == "3" else "ADL"
+        row_type = str(row.get("type"))
+        if row_type == "3":
+            reason = "LIQUIDATION"
+        elif row_type == "6":
+            reason = "ADL"
         elif reason is None and position.algo_id:
             algo = self.client.get_swap_algo(position.algo_id)
             reason = {"tp": "TAKE_PROFIT", "sl": "STOP_LOSS"}.get(algo.actual_side, "EXCHANGE")
             if algo.state in ("live", "pause"):
-                self.client.cancel_swap_algo(position.algo_id)   # closed by hand on OKX: drop the orphan
-                reason = "EXTERNAL"
+                if self.store.get_meta("halted") is not None:
+                    # halted: read-only only — never cancel/POST, even to tidy up an orphan OCO
+                    reason = "EXTERNAL"
+                    self._say("Обнаружен активный защитный OCO по уже закрытой позиции; трейдер "
+                             "остановлен — отмена НЕ выполнена, требуется ручная проверка")
+                    self._notify("Позиция закрыта биржей, но защитный OCO всё ещё активен. Трейдер "
+                                "остановлен: отмена НЕ выполнена автоматически — снимите OCO вручную "
+                                "и проверьте счёт.")
+                else:
+                    self.client.cancel_swap_algo(position.algo_id)   # closed by hand on OKX: drop the orphan
+                    reason = "EXTERNAL"
         reason = reason or "EXCHANGE"
-        self.store.update(position.id, state="CLOSED", closed_at=now.isoformat(),
-                          pnl_usdt=pnl.quantize(Decimal("0.00000001")), exit_reason=reason)
-        self.store.event(now, "CLOSE", f"{reason} {position.side} @ {close_px} pnl {pnl}")
+        forced = reason in ("LIQUIDATION", "ADL")
+        close_time = datetime.fromtimestamp(u_ms / 1000, tz=timezone.utc).isoformat()
+        halt_reason = f"{now.isoformat()} {reason}" if forced else None
+        booked = self.store.close_position(
+            position.id, now=now, closed_at=close_time, pnl_usdt=pnl.quantize(Decimal("0.00000001")),
+            exit_reason=reason, close_detail=f"{reason} {position.side} @ {close_px} pnl {pnl}",
+            halt_reason=halt_reason)
+        if not booked:
+            self._say("Закрытие уже учтено ранее; повторный тик пропущен")
+            return False
         label = {"TAKE_PROFIT": "цель", "STOP_LOSS": "стоп-лосс", "SIGNAL": "решение трейдера",
                  "BOOK_STOP": "стоп книги", "MANUAL": "команда владельца", "LIQUIDATION": "ЛИКВИДАЦИЯ",
-                 "EMERGENCY": "аварийное закрытие", "EXTERNAL": "закрыта вне бота"}.get(reason, reason)
+                 "ADL": "ADL", "EMERGENCY": "аварийное закрытие", "EXTERNAL": "закрыта вне бота"}.get(reason, reason)
         self._say(f"ЗАКРЫТ {position.side.upper()} ({label}) по {close_px}; PnL {pnl:+.2f} USDT")
         self._notify(f"Закрыт {position.side.upper()} ({label}) по {close_px}. PnL {pnl:+.2f} USDT "
                      f"(с комиссиями и фандингом). Книга {self.equity():.2f} USDT.")
+        if forced:
+            self._say(f"HALTED: {reason}")
+            self._notify(f"ОСТАНОВКА. Биржа принудительно закрыла позицию ({label}). Новые сделки "
+                         f"запрещены до ручной проверки и команды --futures-resume.")
         return True
 
 
 def resume(store: FuturesStore, phrase: str, now: datetime) -> bool:
-    halted = store.get_meta("halted")
-    if phrase != RESUME_PHRASE or halted is None or "BOOK_STOP" in halted:
-        return False     # the book stop ends the experiment; it is not resumable
-    store.set_meta("halted", None)
-    store.event(now, "RESUME", "manual")
-    return True
+    """Atomically re-validate eligibility and clear the halt in a single BEGIN IMMEDIATE
+    transaction. The old code read `halted`, counted BOOK_STOP events, read the active position
+    and only then wrote the clear/RESUME event as *separate* `_db()` transactions; a concurrent
+    `step()` could persist a fresh BOOK_STOP halt (or a new active/SETTLING row) in the gap
+    between those reads and the write, and this call would still clear the halt it had already
+    judged resumable before the race. Doing every check, the conditional clear and the RESUME
+    event inside one transaction closes that window: SQLite's writer lock held by BEGIN IMMEDIATE
+    serializes this against any other `_db()` writer on the same file for its whole duration."""
+    if phrase != RESUME_PHRASE:
+        return False
+    with store._db() as db:
+        row = db.execute("SELECT value FROM meta WHERE key='halted'").fetchone()
+        halted = None if row is None else row["value"]
+        if halted is None or "BOOK_STOP" in halted:
+            return False     # the book stop ends the experiment; it is not resumable
+        book_stops = db.execute("SELECT COUNT(*) FROM events WHERE kind='BOOK_STOP'").fetchone()[0]
+        if book_stops > 0:
+            # A book breach happened even if its own halt reason lost the TOCTOU race against a
+            # concurrent generic `_halt()` call and so never made it into the `halted` text itself:
+            # `persist_book_stop` always logs a BOOK_STOP event unconditionally, win or lose. Once
+            # any such event exists, the experiment is over for good — never resumable on a
+            # reason-string technicality.
+            return False
+        active_rows = db.execute(
+            "SELECT id FROM positions WHERE state IN ('OPENING','OPEN','CLOSING','SETTLING')").fetchall()
+        if len(active_rows) > 1:
+            raise TraderError("В журнале больше одной активной позиции фьючерса")
+        if active_rows:
+            return False     # any local active row (OPENING/OPEN/CLOSING/SETTLING) means exposure
+                              # is not yet confirmed flat — never resume while uncertain
+        db.execute("DELETE FROM meta WHERE key='halted'")
+        db.execute("INSERT INTO events(at, kind, detail) VALUES(?, 'RESUME', 'manual')", (now.isoformat(),))
+        return True
 
 
 def run_forever(trader: FuturesTrader, *, on_report: Callable[[FuturesReport], None],
