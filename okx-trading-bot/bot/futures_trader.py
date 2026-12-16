@@ -42,7 +42,7 @@ from uuid import uuid4
 from bot.demo_client import DemoApiCodeError, DemoError
 from bot.demo_trader import DemoTradeClient, OrderUncertain, TraderError, ORDER_NOT_FOUND_CODES
 from bot.news_radar import DEEPSEEK_URL, NewsError
-from bot.regime_strategy import (STOP_DISTANCE_PCT, TAKE_DISTANCE_PCT, TARGET_NOTIONAL_FRACTION,
+from bot.regime_strategy import (STOP_DISTANCE_PCT, TARGET_NOTIONAL_FRACTION,
                                  DailyClose, RegimeSignal, regime_signal)
 from config import ConfigError, _read_env_file
 
@@ -234,6 +234,17 @@ class FuturesClient(DemoTradeClient):
             "instId": INST, "tdMode": "isolated", "side": side, "posSide": pos_side, "ordType": "oco",
             "sz": format(contracts, "f"), "algoClOrdId": algo_client_id,
             "tpTriggerPx": format(take_profit, "f"), "tpOrdPx": "-1",
+            "slTriggerPx": format(stop_loss, "f"), "slOrdPx": "-1"})
+        algo_id = row.get("algoId")
+        if not isinstance(algo_id, str) or not _EXCHANGE_ID.fullmatch(algo_id):
+            raise OrderUncertain("OKX не вернул algoId")
+        return algo_id
+
+    def place_stop_loss(self, *, algo_client_id: str, side: str, pos_side: str, contracts: Decimal,
+                        stop_loss: Decimal) -> str:
+        row = self._post(self._PLACE_ALGO, {
+            "instId": INST, "tdMode": "isolated", "side": side, "posSide": pos_side, "ordType": "conditional",
+            "sz": format(contracts, "f"), "algoClOrdId": algo_client_id,
             "slTriggerPx": format(stop_loss, "f"), "slOrdPx": "-1"})
         algo_id = row.get("algoId")
         if not isinstance(algo_id, str) or not _EXCHANGE_ID.fullmatch(algo_id):
@@ -631,11 +642,13 @@ class FuturesDecision:
     reasons_ru: tuple[str, ...] = ()
     lesson_ru: str = ""
     notes: tuple[str, ...] = ()       # hard-rule adjustments
+    stop_only: bool = False           # regime: stop-loss-only conditional (no take-profit)
 
     def detail(self) -> dict[str, Any]:
         return {"leverage": self.leverage, "margin_pct": str(self.margin_pct),
                 "stop_loss_pct": str(self.stop_loss_pct), "take_profit_pct": str(self.take_profit_pct),
-                "reasons": list(self.reasons_ru), "lesson": self.lesson_ru, "notes": list(self.notes)}
+                "reasons": list(self.reasons_ru), "lesson": self.lesson_ru, "notes": list(self.notes),
+                "stop_only": self.stop_only}
 
 
 def parse_decision(text: str) -> FuturesDecision:
@@ -677,14 +690,21 @@ def apply_hard_rules(decision: FuturesDecision, *, settings: FuturesSettings, ha
     lever = max(1, min(settings.max_lever, decision.leverage))
     margin = max(Decimal("5"), min(Decimal("100"), decision.margin_pct))
     stop = max(settings.stop_range[0], min(settings.stop_range[1], decision.stop_loss_pct))
-    take = max(settings.take_range[0], min(settings.take_range[1], decision.take_profit_pct))
+    if decision.stop_only:
+        take = Decimal("0")            # no take-profit leg for stop-only entries
+    else:
+        take = max(settings.take_range[0], min(settings.take_range[1], decision.take_profit_pct))
     if action in (OPEN_LONG, OPEN_SHORT):
         if lever != decision.leverage:
             notes.append(f"плечо {decision.leverage}x → {lever}x")
-        if stop != decision.stop_loss_pct or take != decision.take_profit_pct:
+        if decision.stop_only:
+            if stop != decision.stop_loss_pct:
+                notes.append(f"стоп приведён к {stop}%")
+        elif stop != decision.stop_loss_pct or take != decision.take_profit_pct:
             notes.append(f"стоп/цель приведены к {stop}% / {take}%")
     return FuturesDecision(action, decision.confidence, lever, margin, stop, take,
-                           decision.reasons_ru, decision.lesson_ru, decision.notes + tuple(notes))
+                           decision.reasons_ru, decision.lesson_ru, decision.notes + tuple(notes),
+                           stop_only=decision.stop_only)
 
 
 class FuturesAnalyst:
@@ -955,8 +975,8 @@ class FuturesTrader:
         raw = FuturesDecision(action, confidence=100, leverage=1,
                               margin_pct=TARGET_NOTIONAL_FRACTION * 100,
                               stop_loss_pct=STOP_DISTANCE_PCT,
-                              take_profit_pct=TAKE_DISTANCE_PCT,
-                              reasons_ru=("режим SMA50",))
+                              take_profit_pct=Decimal("0"),
+                              reasons_ru=("режим SMA50",), stop_only=True)
         return apply_hard_rules(raw, settings=self.settings, has_position=False,
                                 entries_today=self.store.entries_on(now.date().isoformat()))
 
@@ -1088,20 +1108,23 @@ class FuturesTrader:
         order = self._wait(client_id)
         if order is None or not order.terminal:
             raise TraderError("IOC-вход не подтвердился вовремя")
-        opened = self._protect(position, order, decision.stop_loss_pct, decision.take_profit_pct)
+        opened = self._protect(position, order, decision.stop_loss_pct, decision.take_profit_pct,
+                               decision.stop_only)
         if not opened:
             self._notify(header + f"\nВход отменён: цена ушла за лимит проскальзывания ({limit_price}).")
         if opened:
             fresh = self.store.active_position()
             assert fresh is not None
+            exit_text = (f"стоп {fresh.stop_price}" if decision.stop_only
+                         else f"стоп {fresh.stop_price}, цель {fresh.take_price}")
             self._notify(header + ("\n" + "; ".join(notes) if notes else "") +
                          f"\nОткрыт {side.upper()} {fresh.contracts} контр. "
                          f"({fresh.contracts * instrument.ct_val} BTC) {lever}x по {fresh.entry_price}; "
-                         f"стоп {fresh.stop_price}, цель {fresh.take_price}.")
+                         f"{exit_text}.")
         return "OPENED" if opened else "HOLD"
 
     def _protect(self, position: FuturesPosition, order: SwapOrder,
-                 stop_pct: Decimal, take_pct: Decimal) -> bool:
+                 stop_pct: Decimal, take_pct: Decimal, stop_only: bool = False) -> bool:
         if order.pos_side != position.side or order.side != ("buy" if position.side == "long" else "sell"):
             raise TraderError("Ордер входа противоречит позиции")
         if order.filled == 0:
@@ -1111,30 +1134,47 @@ class FuturesTrader:
         tick = self.instrument().tick
         sign = 1 if position.side == "long" else -1
         stop = _tick(order.avg_price * (1 - sign * stop_pct / 100), tick, ROUND_DOWN if sign > 0 else ROUND_UP)
-        take = _tick(order.avg_price * (1 + sign * take_pct / 100), tick, ROUND_UP if sign > 0 else ROUND_DOWN)
+        take_px = _tick(order.avg_price * (1 + sign * take_pct / 100), tick, ROUND_UP if sign > 0 else ROUND_DOWN)
+        take = None if stop_only else take_px
         self.store.update(position.id, contracts=order.filled, entry_price=order.avg_price,
                           stop_price=stop, take_price=take)
+        protect_label = "стоп-лоссом" if stop_only else "SL/TP"
         try:
-            algo_id = self.client.place_oco(algo_client_id="FA" + position.open_client_id[2:],
-                                            side=self._close_side(position.side), pos_side=position.side,
-                                            contracts=order.filled, take_profit=take, stop_loss=stop)
-            algo = self.client.get_swap_algo(algo_id)
-            if algo.state not in ("live", "pause"):
-                raise TraderError(f"OCO не активен ({algo.state})")
+            if stop_only:
+                algo_id = self.client.place_stop_loss(algo_client_id="FA" + position.open_client_id[2:],
+                                                      side=self._close_side(position.side),
+                                                      pos_side=position.side,
+                                                      contracts=order.filled, stop_loss=stop)
+                algo = self.client.get_swap_algo(algo_id)
+                if algo.state not in ("live", "pause"):
+                    raise TraderError(f"Стоп-ордер не активен ({algo.state})")
+            else:
+                algo_id = self.client.place_oco(algo_client_id="FA" + position.open_client_id[2:],
+                                                side=self._close_side(position.side), pos_side=position.side,
+                                                contracts=order.filled, take_profit=take_px, stop_loss=stop)
+                algo = self.client.get_swap_algo(algo_id)
+                if algo.state not in ("live", "pause"):
+                    raise TraderError(f"OCO не активен ({algo.state})")
         except (DemoError, TraderError) as exc:
             confirmed = self._emergency_close(position.id)
             if confirmed:
                 raise TraderError(
-                    f"Защита SL/TP не установлена ({exc}); аварийный ордер закрытия исполнен в "
+                    f"Защита {protect_label} не установлена ({exc}); аварийный ордер закрытия исполнен в "
                     f"полном объёме на своей стороне — фактическая плоская позиция будет "
                     f"подтверждена по истории биржи на следующей сверке") from None
             raise TraderError(
-                f"Защита SL/TP не установлена ({exc}); аварийное закрытие НЕ подтверждено — "
+                f"Защита {protect_label} не установлена ({exc}); аварийное закрытие НЕ подтверждено — "
                 f"позиция может оставаться открытой и без защиты") from None
         self.store.update(position.id, state="OPEN", algo_id=algo_id)
-        self.store.event(self.clock(), "OPEN", f"{position.side} {order.filled} @ {order.avg_price} "
-                                               f"SL {stop} TP {take} algo {algo_id}")
-        self._say(f"ОТКРЫТ {position.side.upper()} {order.filled} контр. по {order.avg_price}; SL {stop}, TP {take}")
+        if stop_only:
+            self.store.event(self.clock(), "OPEN", f"{position.side} {order.filled} @ {order.avg_price} "
+                                                   f"SL {stop} algo {algo_id}")
+            self._say(f"ОТКРЫТ {position.side.upper()} {order.filled} контр. по {order.avg_price}; SL {stop}")
+        else:
+            self.store.event(self.clock(), "OPEN", f"{position.side} {order.filled} @ {order.avg_price} "
+                                                   f"SL {stop} TP {take_px} algo {algo_id}")
+            self._say(f"ОТКРЫТ {position.side.upper()} {order.filled} контр. по {order.avg_price}; "
+                      f"SL {stop}, TP {take_px}")
         return True
 
     def _emergency_close(self, position_id: int) -> bool:
@@ -1449,6 +1489,13 @@ def run_forever(trader: FuturesTrader, *, on_report: Callable[[FuturesReport], N
         sleeper(tick)
 
 
+def _position_line(active: FuturesPosition) -> str:
+    """One-line position summary; stop-only positions show no take-profit leg."""
+    take = "" if active.take_price is None else f", TP {active.take_price}"
+    return (f"{active.state} {active.side.upper()} {active.contracts} контр. {active.lever}x "
+            f"от {active.entry_price}, SL {active.stop_price}{take}")
+
+
 def summary_lines(store: FuturesStore, settings: FuturesSettings, price: Decimal | None) -> list[str]:
     """Book, trades and the buy-and-hold comparison for status and reports."""
     closed = store.closed_positions()
@@ -1461,9 +1508,7 @@ def summary_lines(store: FuturesStore, settings: FuturesSettings, price: Decimal
              f"  статус: {'HALTED — ' + halted if halted else 'работает'}",
              f"  книга {equity:.2f} USDT из {settings.budget_usdt} ({(equity / settings.budget_usdt - 1) * 100:+.1f}%), "
              f"сделок {len(closed)} (прибыльных {wins})",
-             "  позиция: " + ("нет" if active is None else
-                              f"{active.state} {active.side.upper()} {active.contracts} контр. {active.lever}x "
-                              f"от {active.entry_price}, SL {active.stop_price}, TP {active.take_price}")]
+             "  позиция: " + ("нет" if active is None else _position_line(active))]
     start = store.get_meta("start_price")
     if start and price:
         hold = (price / Decimal(start) - 1) * 100

@@ -29,7 +29,9 @@ SMA_PERIOD = 50
 TREND_LOOKBACK = 10
 TARGET_NOTIONAL_FRACTION = Decimal("0.5")
 STOP_DISTANCE_PCT = Decimal("2")
-TAKE_DISTANCE_PCT = Decimal("30")
+# The reviewed regime_paper has no take-profit leg: entries are protected by a
+# stop-loss-only conditional algo and exit on the next signal (or the stop), so
+# there is deliberately no TAKE_DISTANCE_PCT constant here.
 
 DAY_MS = 86_400_000
 _MIN_CLOSES = SMA_PERIOD + TREND_LOOKBACK  # 60: first index with a decision

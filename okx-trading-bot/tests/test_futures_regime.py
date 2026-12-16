@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -94,26 +95,75 @@ class RegimeTraderTests(unittest.TestCase):
         self.assertEqual(len(decisions), 1)
         self.assertEqual(decisions[0]["trigger"], "REGIME")
 
-    def test_regime_opens_long_with_exact_sizes_stops_tp_and_1x(self) -> None:
+    def test_regime_opens_long_with_exact_sizes_stop_only_and_1x(self) -> None:
         self._daily = regime_closes("LONG")
         report = self.tick()
         self.assertEqual(report.status, "OPENED", report.lines)
         position = self.store.active_position()
         self.assertEqual((position.state, position.side, position.lever), ("OPEN", "long", 1))
         self.assertEqual(position.contracts, D("0.5"))
-        self.assertEqual((position.stop_price, position.take_price), (D("98000.0"), D("130000.0")))
+        self.assertEqual(position.stop_price, D("98000.0"))
+        self.assertIsNone(position.take_price)                 # paper has no take-profit
         decision = self.store.recent_decisions(1)[0]
         self.assertEqual((decision["action"], decision["confidence"], decision["trigger"]),
                          (OPEN_LONG, 100, "REGIME"))
+        self.assertEqual(json.loads(decision["detail"])["stop_only"], True)
 
-    def test_regime_opens_short_with_exact_sizes_stops_tp_and_1x(self) -> None:
+    def test_regime_opens_short_with_exact_sizes_stop_only_and_1x(self) -> None:
         self._daily = regime_closes("SHORT")
         report = self.tick()
         self.assertEqual(report.status, "OPENED", report.lines)
         position = self.store.active_position()
         self.assertEqual((position.state, position.side, position.lever), ("OPEN", "short", 1))
         self.assertEqual(position.contracts, D("0.5"))
-        self.assertEqual((position.stop_price, position.take_price), (D("102000.0"), D("70000.0")))
+        self.assertEqual(position.stop_price, D("102000.0"))
+        self.assertIsNone(position.take_price)
+
+    def test_regime_places_stop_loss_only_conditional_algo(self) -> None:
+        self._daily = regime_closes("LONG")
+        self.assertEqual(self.tick().status, "OPENED")
+        posts = [body for m, p, body in self.okx.calls
+                 if m == "POST" and p == "/api/v5/trade/order-algo"]
+        self.assertEqual(len(posts), 1)
+        body = posts[0]
+        self.assertEqual(body["ordType"], "conditional")
+        self.assertEqual(body["side"], "sell")
+        self.assertEqual(body["posSide"], "long")
+        self.assertEqual(body["sz"], "0.5")
+        self.assertTrue(body["algoClOrdId"].startswith("FA"))
+        self.assertEqual(body["slTriggerPx"], "98000.0")
+        self.assertEqual(body["slOrdPx"], "-1")
+        for forbidden in ("tpTriggerPx", "tpOrdPx", "tp"):
+            self.assertNotIn(forbidden, body)
+
+    def test_regime_stop_loss_settles_from_history(self) -> None:
+        self._daily = regime_closes("LONG")
+        self.assertEqual(self.tick().status, "OPENED")
+        position = self.store.active_position()
+        self.okx.trigger(position.algo_id, "sl")
+        report = self.tick(1)
+        self.assertEqual(report.status, "CLOSED", report.lines)
+        closed = self.store.closed_positions()[0]
+        self.assertEqual(closed.exit_reason, "STOP_LOSS")
+        self.assertLess(closed.pnl_usdt, 0)
+
+    def test_ai_path_still_places_oco_not_stop_only(self) -> None:
+        trader = self._make_trader(FuturesSettings())  # strategy="ai"
+        self.analyst.answers.append(long())
+        self.assertEqual(trader.step().status, "OPENED")
+        posts = [body for m, p, body in self.okx.calls
+                 if m == "POST" and p == "/api/v5/trade/order-algo"]
+        self.assertEqual(len(posts), 1)
+        body = posts[0]
+        self.assertEqual(body["ordType"], "oco")
+        self.assertIn("tpTriggerPx", body)
+        self.assertIn("tpOrdPx", body)
+        self.assertIn("slTriggerPx", body)
+        self.assertIn("slOrdPx", body)
+        decision = self.store.recent_decisions(1)[0]
+        self.assertEqual(json.loads(decision["detail"])["stop_only"], False)
+        position = self.store.active_position()
+        self.assertIsNotNone(position.take_price)
 
     def test_regime_hold_same_side_marks_day(self) -> None:
         self._daily = regime_closes("LONG")

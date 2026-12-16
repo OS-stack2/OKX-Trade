@@ -7,7 +7,7 @@ from decimal import Decimal
 import unittest
 
 from bot.regime_strategy import (
-    DAY_MS, SMA_PERIOD, TREND_LOOKBACK, STOP_DISTANCE_PCT, TAKE_DISTANCE_PCT,
+    DAY_MS, SMA_PERIOD, TREND_LOOKBACK, STOP_DISTANCE_PCT,
     TARGET_NOTIONAL_FRACTION, DailyClose, RegimeSignal, parse_confirmed_daily_closes,
     regime_signal, signal_for,
 )
@@ -175,7 +175,11 @@ class TestConstants(unittest.TestCase):
         self.assertEqual(TREND_LOOKBACK, 10)
         self.assertEqual(TARGET_NOTIONAL_FRACTION, Decimal("0.5"))
         self.assertEqual(STOP_DISTANCE_PCT, Decimal("2"))
-        self.assertEqual(TAKE_DISTANCE_PCT, Decimal("30"))
+
+    def test_no_take_profit_constant(self) -> None:
+        # The reviewed paper has no take-profit leg: the regime entry is a
+        # stop-loss-only conditional algo (2% stop, signal exit, costs only).
+        self.assertFalse(hasattr(__import__("bot.regime_strategy", fromlist=["x"]), "TAKE_DISTANCE_PCT"))
 
 
 if __name__ == "__main__":
