@@ -39,6 +39,10 @@ class FakeSwap:
         self.calls: list[tuple[str, str, object]] = []
         self.fail_algo = False
         self.now_ms = int(NOW.timestamp() * 1000)
+        self.band: tuple[D, D, int, bool] | None = None   # (buyLmt, sellLmt, ts_ms, enabled); None = auto-wide
+        self.band_rows: list[dict] | None = None           # raw override for malformed-data tests
+        self.pending_rows: list[dict] | None = None        # orders-pending override; None = auto []
+        self.position_rows: list[dict] | None = None       # raw positions override (net/cross tests)
 
     def ok(self, rows):
         return {"code": "0", "msg": "", "data": rows}
@@ -95,11 +99,22 @@ class FakeSwap:
                 algo["state"] = "canceled"
             return self.ok([{"algoId": algo["algoId"], "sCode": "0"}])
         if method == "GET" and path == "/api/v5/account/positions":
+            if self.position_rows is not None:
+                return self.ok(self.position_rows)
             return self.ok([{"instId": "BTC-USDT-SWAP", "posSide": side, "mgnMode": "isolated",
                              "pos": str(p["pos"]), "avgPx": str(p["avg"]), "upl": str(self.upl(side)),
                              "liqPx": "1"} for side, p in self.positions.items()])
+        if method == "GET" and path == "/api/v5/trade/orders-pending":
+            return self.ok(self.pending_rows if self.pending_rows is not None else [])
         if method == "GET" and path == "/api/v5/market/ticker":
             return self.ok([{"instId": "BTC-USDT-SWAP", "last": str(self.price)}])
+        if method == "GET" and path == "/api/v5/public/price-limit":
+            if self.band_rows is not None:
+                return self.ok(self.band_rows)
+            buy, sell, ts, enabled = self.band or (self.price * D("1.05"), self.price * D("0.95"),
+                                                    self.now_ms, True)
+            return self.ok([{"instId": "BTC-USDT-SWAP", "instType": "SWAP", "buyLmt": str(buy),
+                             "sellLmt": str(sell), "ts": str(ts), "enabled": enabled}])
         if method == "GET" and path == "/api/v5/account/positions-history":
             return self.ok(self.history)
         raise AssertionError(f"unexpected {method} {path}")

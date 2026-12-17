@@ -32,6 +32,9 @@ class DemoApiCodeError(DemoError):
     def __init__(self, message: str, code: str) -> None:
         super().__init__(message)
         self.code = code
+        self.s_msg: str | None = None    # raw per-row sMsg, if any; callers must sanitize before logging
+        self.row_confirmed: bool = False  # True only for a single, matching, non-empty per-row sCode
+        self.row_client_id: str | None = None  # the row's own clOrdId, if the envelope carried one
 
 
 @dataclass(frozen=True, repr=False)

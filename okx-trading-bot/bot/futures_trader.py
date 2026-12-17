@@ -57,6 +57,8 @@ TAKER_FEE = Decimal("0.0005")          # OKX regular tier, swap taker, per side
 RECONCILE_EVERY = timedelta(seconds=10)
 SETTLE_TIMEOUT = timedelta(minutes=10)
 PENDING_GRACE = timedelta(minutes=2)
+REGIME_BACKOFF_INITIAL_S = 5
+REGIME_BACKOFF_MAX_S = 300
 _CLIENT_ID = re.compile(r"FT[a-f0-9]{30}\Z")
 _EXCHANGE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 ZERO = Decimal(0)
@@ -92,6 +94,63 @@ def _tick(value: Decimal, step: Decimal, rounding: str) -> Decimal:
 
 def _ms(moment: datetime) -> int:
     return int(moment.timestamp() * 1000)
+
+
+_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _sanitize_band_bounds(s_msg: Any) -> str:
+    """Extract only the numeric bounds OKX may put in sMsg for a price-band rejection;
+    the raw message/keys are never journaled, only up to two sanitized numbers."""
+    if not isinstance(s_msg, str) or not s_msg:
+        return ""
+    numbers = _NUM_RE.findall(s_msg)[:2]
+    return f" (границы {'..'.join(numbers)})" if numbers else ""
+
+
+def _band_dec(value: Any, label: str) -> Decimal:
+    """Like `_dec`, but raises DemoError (transient, never a HALT) for the price-band read."""
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise DemoError(f"Ценовой коридор BTC-USDT-SWAP: некорректное поле {label}") from exc
+    if not number.is_finite() or number <= 0:
+        raise DemoError(f"Ценовой коридор BTC-USDT-SWAP: некорректное поле {label}")
+    return number
+
+
+@dataclass(frozen=True)
+class PriceBand:
+    """OKX `/api/v5/public/price-limit`: the band the exchange will accept an order within."""
+
+    buy_lmt: Decimal
+    sell_lmt: Decimal
+    ts_ms: int
+
+
+def _band_entry_price(price: Decimal, slip: Decimal, tick: Decimal, band: PriceBand, side: str) -> Decimal | None:
+    """Tick-grid IOC limit price, rounded INWARD of both the slippage cap and the exchange's own
+    price band, so neither the original `max_entry_slippage_pct` nor the band is ever enlarged by
+    tick rounding. None means no safe price exists (impossible / no safe tick / outside the band);
+    the caller must then skip the entry entirely rather than send an order that is bound to 51006
+    or, worse, fill at a worse price than the configured cap."""
+    if side == "long":
+        cap = price * (1 + slip)
+        ceiling = band.buy_lmt - tick
+        if ceiling <= 0:
+            return None
+        candidate = _floor(min(cap, ceiling), tick)
+        if not (0 < candidate <= cap and band.sell_lmt <= candidate <= band.buy_lmt):
+            return None
+        return candidate
+    floor_px = price * (1 - slip)
+    wall = band.sell_lmt + tick
+    if wall <= 0:
+        return None
+    candidate = _tick(max(floor_px, wall), tick, ROUND_UP)
+    if not (candidate >= floor_px > 0 and band.sell_lmt <= candidate <= band.buy_lmt):
+        return None
+    return candidate
 
 
 # --- market data ------------------------------------------------------------------
@@ -169,12 +228,41 @@ class FuturesClient(DemoTradeClient):
     _POS_HISTORY = "/api/v5/account/positions-history"
     _SET_LEVER = "/api/v5/account/set-leverage"
     _TICKER = "/api/v5/market/ticker"
-    _ALLOWED_PATHS = DemoTradeClient._ALLOWED_PATHS | frozenset({_POSITIONS, _POS_HISTORY, _TICKER})
+    _PRICE_LIMIT = "/api/v5/public/price-limit"
+    _ALLOWED_PATHS = DemoTradeClient._ALLOWED_PATHS | frozenset({_POSITIONS, _POS_HISTORY, _TICKER, _PRICE_LIMIT})
     _POST_PATHS = DemoTradeClient._POST_PATHS | frozenset({_SET_LEVER})
+    _BAND_MAX_AGE_MS = 5_000
+    _BAND_MAX_FUTURE_MS = 1_000
 
     def get_demo_price(self) -> Decimal:
         """Last price of the simulated Demo market, where the orders fill (it differs from the live market)."""
         return read_swap_price(self)
+
+    def get_price_band(self) -> PriceBand:
+        """OKX's own enforced price band for BTC-USDT-SWAP, just before an entry: a single,
+        enabled, fresh row for this exact instrument/instType, with a positive, finite,
+        internally consistent (sellLmt <= buyLmt) band. Any violation raises DemoError — a
+        transient, retryable read failure (never a HALT) — so the caller fails closed: no IOC
+        is ever sent on invalid, stale, unavailable or disabled data."""
+        rows = self._get(self._PRICE_LIMIT, {"instId": INST})
+        if len(rows) != 1:
+            raise DemoError("Ценовой коридор BTC-USDT-SWAP не определён однозначно")
+        row = rows[0]
+        if row.get("instId") != INST or row.get("instType") != "SWAP":
+            raise DemoError("Ценовой коридор не относится к BTC-USDT-SWAP")
+        if row.get("enabled") is not True:
+            raise DemoError("Ценовой коридор BTC-USDT-SWAP отключён биржей")
+        ts = _ms_int(row.get("ts"))
+        if ts is None:
+            raise DemoError("Ценовой коридор BTC-USDT-SWAP: некорректная метка времени")
+        age_ms = _ms(self._clock()) - ts
+        if age_ms > self._BAND_MAX_AGE_MS or age_ms < -self._BAND_MAX_FUTURE_MS:
+            raise DemoError("Ценовой коридор BTC-USDT-SWAP устарел или помечен временем в будущем")
+        buy_lmt = _band_dec(row.get("buyLmt"), "buyLmt")
+        sell_lmt = _band_dec(row.get("sellLmt"), "sellLmt")
+        if sell_lmt > buy_lmt:
+            raise DemoError("Ценовой коридор BTC-USDT-SWAP противоречив (sellLmt > buyLmt)")
+        return PriceBand(buy_lmt, sell_lmt, ts)
 
     def set_leverage(self, lever: int, pos_side: str) -> None:
         if not 1 <= lever <= 10 or pos_side not in ("long", "short"):
@@ -198,15 +286,35 @@ class FuturesClient(DemoTradeClient):
 
     def place_ioc_limit(self, *, client_id: str, side: str, pos_side: str,
                         contracts: Decimal, limit_price: Decimal) -> None:
+        """Strict for IOC only: a rejection is treated as an unambiguous per-order 51006 (or any
+        other definite business code) ONLY when `_post` confirms exactly one row with its own
+        sCode AND (when the row carries a clOrdId) that id matches the one we sent. Any other
+        shape — no row, missing/empty sCode, a mismatched id, or a malformed/timeout/unknown
+        response from `_post` itself — is OrderUncertain: the caller must leave the just-created
+        OPENING row exactly as it is for `_reconcile`, never VOID it and never retry on it."""
         if (not _CLIENT_ID.fullmatch(client_id) or side not in ("buy", "sell")
                 or pos_side not in ("long", "short") or contracts <= 0 or limit_price <= 0):
             raise DemoError("Некорректные параметры ордера")
-        row = self._post(self._PLACE_ORDER, {
-            "instId": INST, "tdMode": "isolated", "clOrdId": client_id, "side": side,
-            "posSide": pos_side, "ordType": "ioc", "px": format(limit_price, "f"),
-            "sz": format(contracts, "f")})
+        try:
+            row = self._post(self._PLACE_ORDER, {
+                "instId": INST, "tdMode": "isolated", "clOrdId": client_id, "side": side,
+                "posSide": pos_side, "ordType": "ioc", "px": format(limit_price, "f"),
+                "sz": format(contracts, "f")})
+        except DemoApiCodeError as exc:
+            if not getattr(exc, "row_confirmed", False):
+                raise OrderUncertain(
+                    f"Неоднозначный ответ биржи на вход (код {exc.code}); проверка — при сверке") from None
+            sent_id = getattr(exc, "row_client_id", None)
+            if sent_id is not None and sent_id != client_id:
+                raise OrderUncertain(
+                    "Ответ биржи на вход относится к другому ордеру; проверка — при сверке") from None
+            raise
         if not isinstance(row.get("ordId"), str) or not _EXCHANGE_ID.fullmatch(row["ordId"]):
             raise OrderUncertain("OKX не вернул ordId")
+        success_id = row.get("clOrdId")
+        if success_id is not None and success_id != client_id:
+            raise OrderUncertain(
+                "Подтверждение входа относится к другому ордеру; проверка — при сверке")
 
     def get_swap_order(self, client_id: str) -> SwapOrder | None:
         try:
@@ -222,7 +330,12 @@ class FuturesClient(DemoTradeClient):
                 or row.get("side") not in ("buy", "sell") or row.get("posSide") not in ("long", "short")
                 or not isinstance(row.get("state"), str)):
             raise TraderError("Ордер OKX противоречит ожидаемому BTC-USDT-SWAP")
-        filled = _dec(row.get("accFillSz") or "0", "accFillSz")
+        if row.get("accFillSz") in (None, ""):
+            # Never coerce a missing/empty fill size to zero: that would manufacture "confirmed
+            # no fill" evidence out of an unreadable response, letting a retry proceed on top of
+            # unknown exposure. Fail closed (raise) instead — no retry, journal stays reconcilable.
+            raise TraderError("Ордер не сообщает поле accFillSz")
+        filled = _dec(row["accFillSz"], "accFillSz")
         avg = _dec(row.get("avgPx") or "0", "avgPx")
         if filled > 0 and avg <= 0:
             raise TraderError("Цена исполнения неизвестна")
@@ -259,6 +372,34 @@ class FuturesClient(DemoTradeClient):
 
     def cancel_swap_algo(self, algo_id: str) -> None:
         self._post(self._CANCEL_ALGOS, [{"algoId": algo_id, "instId": INST}])
+
+    def get_swap_pending_orders(self) -> list[dict[str, Any]]:
+        """Strict resting-order check, filtered to this exact instrument and instType=SWAP; any
+        row that claims to match the filter but contradicts it is a hard contradiction, never
+        silently ignored. The caller enforces this list empty before trusting flatness."""
+        rows = self._get(self._PENDING, {"instId": INST, "instType": "SWAP"})
+        for row in rows:
+            if row.get("instId") != INST or row.get("instType") != "SWAP":
+                raise TraderError("Ордер в очереди не относится к BTC-USDT-SWAP")
+        return rows
+
+    def is_flat(self) -> bool:
+        """Single strict positions fetch: True only when every row for this instrument — any
+        posSide (long/short/net) and any mgnMode (isolated/cross) — reports exactly zero
+        contracts. Unlike `get_position` (which only looks at isolated long/short rows and
+        silently skips anything else), this never misses exposure sitting under a different
+        posSide/mgnMode than the bot's own isolated long/short convention. A missing or empty
+        `pos` field is NEVER coerced to zero (never treated as evidence of flatness): that is an
+        unreadable exchange response, not a confirmed no-fill, so it fails closed (raises)."""
+        rows = self._get(self._POSITIONS, {"instType": "SWAP", "instId": INST})
+        for row in rows:
+            if row.get("instId") != INST:
+                raise TraderError("Позиция в ответе не относится к BTC-USDT-SWAP")
+            if row.get("pos") in (None, ""):
+                raise TraderError("Позиция не сообщает поле pos")
+            if _dec(row["pos"], "pos", signed=True) != 0:
+                return False
+        return True
 
     def get_position(self, pos_side: str) -> SwapPosition | None:
         rows = self._get(self._POSITIONS, {"instType": "SWAP", "instId": INST})
@@ -367,7 +508,16 @@ class FuturesStore:
                             open_client_id TEXT NOT NULL UNIQUE, close_client_id TEXT, contracts TEXT NOT NULL,
                             lever INTEGER NOT NULL, entry_price TEXT, stop_price TEXT, take_price TEXT,
                             algo_id TEXT, opened_at TEXT NOT NULL, closed_at TEXT, pnl_usdt TEXT,
-                            exit_reason TEXT, decision_id INTEGER)""")
+                            exit_reason TEXT, decision_id INTEGER, retry_of TEXT)""")
+                        # Migration for a pre-existing DB created before `retry_of` existed:
+                        # CREATE TABLE IF NOT EXISTS above is a no-op on an existing table, so the
+                        # column is added here; "duplicate column" means a fresh DB already has it
+                        # from the CREATE TABLE above and is silently ignored.
+                        try:
+                            db.execute("ALTER TABLE positions ADD COLUMN retry_of TEXT")
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column" not in str(exc):
+                                raise
                         db.execute("""CREATE TABLE IF NOT EXISTS decisions (
                             id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, trigger TEXT NOT NULL,
                             action TEXT NOT NULL, confidence INTEGER NOT NULL, price TEXT NOT NULL,
@@ -461,6 +611,59 @@ class FuturesStore:
             db.execute("INSERT INTO positions(state, side, open_client_id, contracts, lever, opened_at, decision_id) "
                        "VALUES('OPENING', ?, ?, ?, ?, ?, ?)",
                        (side, client_id, format(contracts, "f"), lever, now.isoformat(), decision_id))
+            row = db.execute("SELECT * FROM positions WHERE open_client_id=?", (client_id,)).fetchone()
+        position = self._position(row)
+        assert position is not None
+        return position
+
+    def reserve_opening(self, *, side: str, client_id: str, contracts: Decimal, lever: int,
+                        now: datetime, decision_id: int | None,
+                        day_key: str | None = None, retry_of: str | None = None) -> FuturesPosition:
+        """Atomically verify no halt and no existing active position, optionally also durably
+        mark `day_key` as the regime day's one reservation, and create the OPENING row — all in a
+        single BEGIN IMMEDIATE transaction. A crash right after this commits can never be replayed
+        into a second, independent attempt for the same halt/active-position/day precondition: the
+        checks and the write happen under one writer-lock hold, closing the TOCTOU window the old
+        code had between a separate `create_opening()` and a later, separate `last_regime_day`
+        `set_meta()` call after the action was already attempted.
+
+        `retry_of` links a SINGLE retry attempt, in the same transaction, to the exact prior
+        VOID it answers: the referenced row must exist, be VOID with a `REJECTED 51006` exit
+        reason, carry the SAME `decision_id` and `side`, be opened on the SAME UTC day as `now`,
+        and itself be an ORIGINAL attempt (`retry_of IS NULL`) — never a retry of a retry, which
+        would otherwise chain an unbounded number of attempts instead of exactly one ever. No
+        other row may already reference it either (at most one retry per voided attempt, ever).
+        """
+        with self._db() as db:
+            halted = db.execute("SELECT value FROM meta WHERE key='halted'").fetchone()
+            if halted is not None:
+                raise TraderError("Вход отменён: обнаружен HALT при резервировании попытки")
+            active = db.execute(
+                "SELECT id FROM positions WHERE state IN ('OPENING','OPEN','CLOSING','SETTLING')").fetchall()
+            if active:
+                raise TraderError("Вход отменён: уже есть активная позиция фьючерса")
+            if retry_of is not None:
+                day = now.date().isoformat()
+                voided = db.execute(
+                    "SELECT decision_id FROM positions WHERE open_client_id=? AND state='VOID' "
+                    "AND exit_reason='REJECTED 51006' AND substr(opened_at,1,10)=? "
+                    "AND retry_of IS NULL AND side=?",
+                    (retry_of, day, side)).fetchone()
+                if voided is None or voided["decision_id"] != decision_id:
+                    raise TraderError(
+                        "Повтор отменён: исходная отклонённая (51006) попытка этих же суток/решения не найдена")
+                dup = db.execute("SELECT id FROM positions WHERE retry_of=?", (retry_of,)).fetchone()
+                if dup is not None:
+                    raise TraderError("Повтор отменён: для этой отклонённой попытки уже был повтор")
+            if day_key is not None:
+                row = db.execute("SELECT value FROM meta WHERE key='last_regime_day'").fetchone()
+                if row is not None and row["value"] == day_key:
+                    raise TraderError("Вход отменён: сутки режима уже зарезервированы")
+                db.execute("INSERT INTO meta(key, value) VALUES('last_regime_day', ?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (day_key,))
+            db.execute("INSERT INTO positions(state, side, open_client_id, contracts, lever, opened_at, "
+                       "decision_id, retry_of) VALUES('OPENING', ?, ?, ?, ?, ?, ?, ?)",
+                       (side, client_id, format(contracts, "f"), lever, now.isoformat(), decision_id, retry_of))
             row = db.execute("SELECT * FROM positions WHERE open_client_id=?", (client_id,)).fetchone()
         position = self._position(row)
         assert position is not None
@@ -908,23 +1111,62 @@ class FuturesTrader:
     # --- regime (deterministic daily SMA50) -------------------------------------
     def _regime_step(self, now: datetime) -> FuturesReport | None:
         """One regime evaluation per UTC day, after 00:02; deferred while a position is
-        OPENING/CLOSING/SETTLING. Transient market-data errors propagate to step()'s existing
-        ERROR path (never a halt, never a trade on stale/unconfirmed data)."""
+        OPENING/CLOSING/SETTLING. Transient market-data/price-band errors propagate to step()'s
+        existing ERROR path (never a halt, never a trade on stale/unconfirmed data); each such
+        failure also sets a real, growing backoff (`_bump_regime_backoff`) so a persistent
+        failure cannot hammer the exchange every tick — the next attempt is skipped silently
+        until the backoff elapses. A clean action (including a cleanly voided/rejected entry)
+        clears the backoff."""
         day_key = now.date().isoformat()
         if now.hour == 0 and now.minute < 2:
             return None
         if self.store.get_meta("last_regime_day") == day_key:
             return None
+        backoff_until = self.store.get_meta("regime_backoff_until")
+        if backoff_until is not None and now < datetime.fromisoformat(backoff_until):
+            return None     # real backoff after a transient regime failure; retried once it elapses
         position = self.store.active_position()
         if position is not None and position.state != "OPEN":
             return None  # defer: reconciliation will settle/flatten it first
         if self.daily_closes is None:
             self._say("Режим regime требует провайдер дневных свечей")
             return self._report("ERROR")
-        signal = regime_signal(self.daily_closes())
-        if position is None:
-            return self._regime_flat(signal, now)
-        return self._regime_open(signal, position, now)
+        try:
+            signal = regime_signal(self.daily_closes())
+        except DemoError:
+            self._bump_regime_backoff(now)
+            raise
+        expected_day = now.date() - timedelta(days=1)
+        if signal.last_day != expected_day:
+            # Stale (older candle), unconfirmed-today misread, or a future-dated candle: never
+            # act on it. ERROR (never a halt, never a trade); last_regime_day stays unset so
+            # the next tick retries once fresh, confirmed data for `expected_day` is available.
+            self._say(f"Свечи режима не подтверждены на {expected_day.isoformat()} "
+                      f"(получено {signal.last_day.isoformat()})")
+            return self._report("ERROR")
+        try:
+            if position is None:
+                result = self._regime_flat(signal, now)
+            else:
+                result = self._regime_open(signal, position, now)
+        except DemoError:
+            self._bump_regime_backoff(now)
+            raise
+        self._clear_regime_backoff()
+        return result
+
+    def _bump_regime_backoff(self, now: datetime) -> None:
+        """Exponential backoff (5s, 10s, 20s, ... capped at 5 minutes) persisted so it survives
+        a crash/restart; never a HALT, only a delay on the next regime retry."""
+        prev = int(self.store.get_meta("regime_backoff_s") or "0")
+        next_s = min(REGIME_BACKOFF_MAX_S, prev * 2 if prev else REGIME_BACKOFF_INITIAL_S)
+        self.store.set_meta("regime_backoff_s", str(next_s))
+        self.store.set_meta("regime_backoff_until", (now + timedelta(seconds=next_s)).isoformat())
+
+    def _clear_regime_backoff(self) -> None:
+        if self.store.get_meta("regime_backoff_s") is not None:
+            self.store.set_meta("regime_backoff_s", None)
+            self.store.set_meta("regime_backoff_until", None)
 
     def _regime_flat(self, signal: RegimeSignal, now: datetime) -> FuturesReport:
         day_key = now.date().isoformat()
@@ -938,12 +1180,24 @@ class FuturesTrader:
         action = OPEN_LONG if signal.signal == "LONG" else OPEN_SHORT
         price = self.price()
         decision = self._regime_decision(action, now)
+        if decision.action not in (OPEN_LONG, OPEN_SHORT):
+            # Hard rules blocked the entry (max entries/day, confidence floor, etc.): record
+            # HOLD and mark the day done. Never fall through into _open, which only opens.
+            self.store.add_decision(
+                now=now, trigger="REGIME", action=HOLD, confidence=100, price=price,
+                detail={**decision.detail(), **self._regime_detail(signal)})
+            reason = "; ".join(decision.notes) if decision.notes else "правило блокирует вход"
+            self._say(f"режим SMA50: HOLD — {reason} (закрытие {signal.close})")
+            self.store.set_meta("last_regime_day", day_key)
+            return self._report("HOLD")
         decision_id = self.store.add_decision(
             now=now, trigger="REGIME", action=decision.action, confidence=100, price=price,
             detail={**decision.detail(), **self._regime_detail(signal)})
         self._say(f"режим SMA50: {decision.action} (закрытие {signal.close})")
-        status = self._open(decision, decision_id, price, self._regime_header(signal))
-        # Mark the day once the action completed (opened, or cleanly rejected/voided). If
+        status = self._open(decision, decision_id, price, self._regime_header(signal), day_key=day_key)
+        # Mark the day once the action completed (opened, or cleanly rejected/voided). The entry
+        # path above already marks it atomically with the first reservation (`reserve_opening`);
+        # this call is idempotent and still needed for the hard-rule-blocked/FLAT HOLD paths. If
         # _open raises, the day stays pending so a crash/restart re-evaluates it.
         self.store.set_meta("last_regime_day", day_key)
         return self._report(status)
@@ -1064,7 +1318,13 @@ class FuturesTrader:
         return "\n".join(lines)
 
     # --- entry ------------------------------------------------------------------
-    def _open(self, decision: FuturesDecision, decision_id: int, price: Decimal, header: str) -> str:
+    def _open(self, decision: FuturesDecision, decision_id: int, price: Decimal, header: str,
+              day_key: str | None = None) -> str:
+        if decision.action not in (OPEN_LONG, OPEN_SHORT):
+            # Defense in depth: _open only ever opens a position. Any caller handing it a
+            # HOLD/CLOSE (e.g. a decision downgraded by apply_hard_rules) is a logic bug, not
+            # a trading decision — never infer a side from it (no fallback short/long).
+            raise TraderError(f"_open вызван с недопустимым действием {decision.action}")
         now = self.clock()
         side = "long" if decision.action == OPEN_LONG else "short"
         instrument = self.instrument()
@@ -1089,25 +1349,12 @@ class FuturesTrader:
             self._say(f"Вход пропущен: {contracts} контрактов меньше минимума {instrument.min_size}")
             return "HOLD"
         self.client.set_leverage(lever, side)
-        client_id = "FT" + uuid4().hex[:30]
-        position = self.store.create_opening(side=side, client_id=client_id, contracts=contracts, lever=lever,
-                                             now=now, decision_id=decision_id)
-        if side == "long":
-            limit_price = _tick(price * (1 + self.settings.max_entry_slippage_pct), instrument.tick, ROUND_UP)
-        else:
-            limit_price = _tick(price * (1 - self.settings.max_entry_slippage_pct), instrument.tick, ROUND_DOWN)
-        self.store.event(now, "OPEN_SENT", f"{client_id} {side} {contracts} {lever}x ioc@{limit_price}")
-        try:
-            self.client.place_ioc_limit(client_id=client_id, side="buy" if side == "long" else "sell",
-                                        pos_side=side, contracts=contracts, limit_price=limit_price)
-        except DemoApiCodeError as exc:
-            self.store.update(position.id, state="VOID", exit_reason=f"REJECTED {exc.code}")
-            self._say(f"Вход отклонён OKX (код {exc.code})")
-            self._notify(header + f"\nOKX отклонил ордер (код {exc.code}).")
+        outcome = self._attempt_entry(side=side, contracts=contracts, lever=lever,
+                                      decision_id=decision_id, now=now, price=price, header=header,
+                                      day_key=day_key)
+        if outcome is None:
             return "HOLD"
-        order = self._wait(client_id)
-        if order is None or not order.terminal:
-            raise TraderError("IOC-вход не подтвердился вовремя")
+        position, order, limit_price = outcome
         opened = self._protect(position, order, decision.stop_loss_pct, decision.take_profit_pct,
                                decision.stop_only)
         if not opened:
@@ -1122,6 +1369,235 @@ class FuturesTrader:
                          f"({fresh.contracts * instrument.ct_val} BTC) {lever}x по {fresh.entry_price}; "
                          f"{exit_text}.")
         return "OPENED" if opened else "HOLD"
+
+    def _attempt_entry(self, *, side: str, contracts: Decimal, lever: int, decision_id: int, now: datetime,
+                       price: Decimal, header: str,
+                       day_key: str | None = None) -> tuple[FuturesPosition, SwapOrder, Decimal] | None:
+        """Preflight validates a fresh Demo price band BEFORE any journal write: an invalid,
+        stale, disabled or unavailable band raises DemoError straight through (never a HALT,
+        never an orphan OPENING row left for the grace-period VOID — there simply is no row yet).
+        The IOC limit price is computed ONCE per attempt, always intersecting the ORIGINAL entry
+        price's slippage cap (never a refreshed market price) with the exchange's own band, on a
+        Decimal tick grid with the usual inward buffer (see `_band_entry_price`).
+
+        Reserving the OPENING row (and, for the regime strategy's first attempt, durably marking
+        `day_key` as used) happens atomically in one transaction (`FuturesStore.reserve_opening`),
+        immediately followed by a final send-time gate — re-checking halt, the UTC day, and (for
+        a retry) the 0..5s window — AFTER every network call above and right before the actual
+        IOC POST, so a slow band/ticker round trip can never let a stale reservation through.
+
+        On an unambiguous per-row sCode=51006 — never on a malformed/timeout/ambiguous result —
+        exactly one further attempt is made, with a brand-new client id, at a freshly computed
+        price (which never repeats the first attempt's price verbatim), after the first attempt
+        is voided under its own distinct journal entry and every safety check is re-verified from
+        scratch (`_retry_check`). Any other rejection, or an unconfirmed/ambiguous IOC response
+        (OrderUncertain) or wait timeout, never retries and never VOIDs — it is left exactly as
+        OPENING for `_reconcile`, never guessed at here.
+
+        Returns (position, order, limit_price) once an order is confirmed terminal (filled or not
+        — the caller still checks `order.filled`), or None once the attempt is cleanly voided or
+        left pending with nothing to report this tick."""
+        first_started = now
+        instrument = self.instrument()
+        band = self.client.get_price_band()      # preflight BEFORE any journal write
+        limit_price = _band_entry_price(price, self.settings.max_entry_slippage_pct,
+                                        instrument.tick, band, side)
+        if limit_price is None:
+            self._say("Вход пропущен: нет безопасной цены внутри биржевого коридора и лимита проскальзывания")
+            return None
+        first_client_id: str | None = None
+        first_started: datetime | None = None
+        for attempt_no in (1, 2):
+            client_id = "FT" + uuid4().hex[:30]
+            position = self.store.reserve_opening(
+                side=side, client_id=client_id, contracts=contracts, lever=lever, now=self.clock(),
+                decision_id=decision_id, day_key=day_key if attempt_no == 1 else None,
+                retry_of=first_client_id if attempt_no == 2 else None)
+            # Durable pre-send log, written BEFORE the final guard below: OPEN_INTENT is this
+            # attempt's own SQLite INSERT, so it CAN block on the writer lock without creating
+            # a gap — the final guard re-checks halt and resamples the clock STRICTLY AFTER this
+            # write returns, so whatever changed in the world while it was blocking (a HALT, a
+            # clock jump, a stale band) is still caught below, before any send.
+            self._safe_event(self.clock(), "OPEN_INTENT",
+                             f"{client_id} {side} {contracts} {lever}x intent@{limit_price} "
+                             f"original={price} ts_ms={band.ts_ms} попытка {attempt_no}")
+            # Final pre-POST guard, run AFTER `reserve_opening`'s SQLite write, the OPEN_INTENT
+            # write above (both of which can block on the writer lock) and after every network
+            # call above (`get_price_band`, `_retry_check`'s own GETs): HALT is re-checked FIRST
+            # — its own SQLite read can block for a while — and the clock is read ONLY AFTER
+            # that halt check returns, never before it, so a slow halt lookup can never leave a
+            # stale "now_send" that then wrongly judges the band fresh enough to send. Every
+            # other time-sensitive check below (day/band/window) reuses this same post-halt
+            # clock read. From here down to `place_ioc_limit` itself there is NO further
+            # blocking call (no journal write, no SQLite access) — OPEN_SENT is recorded only
+            # AFTER the actual attempt, further below. `elapsed` uses an explicit [0, 5s] bound
+            # (never abs()) so a negative clock jump (wall clock stepped backward between the
+            # actual first send and now_send) is caught exactly like a forward jump past the
+            # window, instead of silently passing because a negative number compares less than
+            # 5 seconds. The window and the day check both anchor on `first_started`, set below
+            # to the ACTUAL first-send instant (never the earlier decision time this method
+            # received), and the day check applies on attempt 2 regardless of whether `day_key`
+            # is set — i.e. for the default AI strategy too, not only the regime one.
+            halted = self.store.get_meta("halted") is not None
+            now_send = self.clock()
+            age_ms = _ms(now_send) - band.ts_ms
+            elapsed = now_send - first_started if first_started is not None else None
+            void_reason = None
+            if halted:
+                void_reason = ("HALTED_BEFORE_SEND", "HALT перед отправкой")
+            elif day_key is not None and now_send.date().isoformat() != day_key:
+                void_reason = ("DAY_CHANGED", "сутки режима сменились перед отправкой")
+            elif first_started is not None and now_send.date().isoformat() != first_started.date().isoformat():
+                void_reason = ("DAY_CHANGED", "сутки сменились с момента первой отправки")
+            elif not (-1000 <= age_ms <= 5000):
+                void_reason = ("BAND_STALE_BEFORE_SEND", f"коридор устарел перед отправкой (возраст {age_ms} мс)")
+            elif attempt_no == 2 and elapsed is not None and not (timedelta(0) <= elapsed <= timedelta(seconds=5)):
+                void_reason = ("RETRY_WINDOW_EXPIRED",
+                               f"окно повтора нарушено перед отправкой ({elapsed.total_seconds()} с)")
+            if void_reason is not None:
+                reason, detail = void_reason
+                self.store.update(position.id, state="VOID", exit_reason=reason)
+                self._safe_event(now_send, "VOID", f"{client_id} {detail}")
+                return None
+            if attempt_no == 1:
+                first_client_id = client_id
+                first_started = now_send      # the retry window/day start at the ACTUAL send
+            # --- no blocking call between this point and the actual POST --------------------
+            try:
+                self.client.place_ioc_limit(client_id=client_id, side="buy" if side == "long" else "sell",
+                                            pos_side=side, contracts=contracts, limit_price=limit_price)
+            except OrderUncertain:
+                # Record OPEN_SENT only now, AFTER the actual attempt — including an uncertain
+                # outcome — so the journal reflects what really happened, never a prediction
+                # made before the send. A failure writing this entry must never interrupt
+                # reconciliation/stop protection below (there is none further on this path;
+                # the row simply stays OPENING, exactly as before).
+                self._safe_event(self.clock(), "OPEN_SENT",
+                                 f"{client_id} {side} {contracts} {lever}x ioc@{limit_price} "
+                                 f"original={price} ts_ms={band.ts_ms} "
+                                 f"band[{band.sell_lmt}..{band.buy_lmt}] попытка {attempt_no} "
+                                 f"исход=неопределён")
+                self._say("Ответ биржи на вход не подтверждён однозначно; проверка — при сверке")
+                return None    # row stays OPENING exactly as-is; no VOID, no retry
+            except DemoApiCodeError as exc:
+                self._safe_event(self.clock(), "OPEN_SENT",
+                                 f"{client_id} {side} {contracts} {lever}x ioc@{limit_price} "
+                                 f"original={price} ts_ms={band.ts_ms} "
+                                 f"band[{band.sell_lmt}..{band.buy_lmt}] попытка {attempt_no} "
+                                 f"исход=отклонён {exc.code}")
+                bounds = _sanitize_band_bounds(getattr(exc, "s_msg", None))
+                # Never VOID on the POST response alone: an independent GET must first verify
+                # the order is genuinely absent or canceled with zero fill, matching OUR OWN
+                # client id/instrument/side/posSide explicitly — never a default/assumed zero.
+                # Ambiguity, an actually-filled or still-active order, or a read error here all
+                # preserve OPENING exactly as-is for `_reconcile`, with no VOID and no retry:
+                # the POST's own rejection text is never enough on its own to discard a row that
+                # might really be a live, matched position.
+                if not self._confirm_rejection(client_id, side):
+                    self._say("Отказ не подтверждён независимой проверкой; проверка — при сверке")
+                    return None
+                self.store.update(position.id, state="VOID", exit_reason=f"REJECTED {exc.code}")
+                self._safe_event(self.clock(), "VOID", f"{client_id} код {exc.code}{bounds}")
+                self._say(f"Вход отклонён OKX (код {exc.code})")
+                self._notify(header + f"\nOKX отклонил ордер (код {exc.code}).")
+                if exc.code == "51006" and attempt_no == 1:
+                    retry = self._retry_check(voided_client_id=client_id, side=side,
+                                              first_started=first_started, original_price=price,
+                                              original_limit_price=limit_price)
+                    if retry is not None:
+                        limit_price, band, fresh_price = retry
+                        self._safe_event(self.clock(), "RETRY",
+                                         f"{client_id} original={price} fresh={fresh_price} "
+                                         f"ts_ms={band.ts_ms} band[{band.sell_lmt}..{band.buy_lmt}] "
+                                         f"новая_цена={limit_price}")
+                        self._say("Повтор входа после 51006: коридор и цена обновлены и перепроверены")
+                        continue
+                return None
+            # The IOC was actually sent (no exception raised above): record OPEN_SENT now, AFTER
+            # the attempt. A logging failure here must never interrupt the wait/reconcile below.
+            self._safe_event(self.clock(), "OPEN_SENT",
+                             f"{client_id} {side} {contracts} {lever}x ioc@{limit_price} "
+                             f"original={price} ts_ms={band.ts_ms} "
+                             f"band[{band.sell_lmt}..{band.buy_lmt}] попытка {attempt_no} исход=отправлен")
+            order = self._wait(client_id)
+            if order is None or not order.terminal:
+                raise TraderError("IOC-вход не подтвердился вовремя")
+            return position, order, limit_price
+        return None
+
+    def _safe_event(self, now: datetime, kind: str, detail: str) -> None:
+        """Best-effort journal write: used for every event logged around an entry attempt.
+        A failure here (e.g. a SQLite I/O error) must never interrupt the caller's own
+        reconciliation/stop-protection flow — swallow it and only surface a notice via `_say`,
+        never re-raise, never block returning to the caller's next step."""
+        try:
+            self.store.event(now, kind, detail)
+        except Exception:
+            self._say(f"Не удалось записать событие {kind} в журнал (не критично)")
+
+    def _confirm_rejection(self, client_id: str, side: str) -> bool:
+        """Independent lookup verifying that `client_id` is genuinely absent on the exchange, or
+        canceled with explicit zero fill AND the SAME side/posSide we actually sent — never a
+        default/assumed zero. Returns False (never VOID, never retry) on any ambiguity, an
+        actually-filled or still-active order, or a read error from the lookup itself."""
+        expected_order_side = "buy" if side == "long" else "sell"
+        try:
+            order = self.client.get_swap_order(client_id)
+        except (DemoError, TraderError):
+            return False        # read error: never trust an unreadable independent lookup
+        if order is None:
+            return True         # the exchange confirms this client id never existed
+        return (order.state in ("canceled", "mmp_canceled") and order.filled == 0
+                and order.side == expected_order_side and order.pos_side == side)
+
+    def _retry_check(self, *, voided_client_id: str, side: str, first_started: datetime,
+                     original_price: Decimal,
+                     original_limit_price: Decimal) -> tuple[Decimal, PriceBand, Decimal] | None:
+        """Every precondition for the single, unambiguous-51006 retry, with exactly one fresh
+        price-band fetch: returns (limit_price, band), or None when any check fails. The final
+        price always intersects the ORIGINAL entry price's slippage cap (never a refreshed market
+        price) with the just-fetched band, so the cap can never drift wider on a retry; a result
+        identical to the first attempt's own price is treated as no retry at all (nothing to gain
+        by resending the same price into the same rejection)."""
+        if self.store.get_meta("halted") is not None or self.store.active_position() is not None:
+            return None
+        now = self.clock()
+        if now.date() != first_started.date() or now - first_started > timedelta(seconds=5):
+            return None
+        try:
+            order = self.client.get_swap_order(voided_client_id)
+            expected_order_side = "buy" if side == "long" else "sell"
+            if order is not None and not (
+                    order.state in ("canceled", "mmp_canceled") and order.filled == 0
+                    and order.side == expected_order_side and order.pos_side == side):
+                # Not definitively absent/canceled-with-zero-fill matching OUR OWN side/posSide:
+                # a "filled" state (even reporting filled=0, a self-contradiction) is never read
+                # as safe absence, and an order found under the wrong side/posSide is never
+                # trusted as confirmation of THIS voided id — never retry on ambiguity.
+                return None
+            if self.client.get_swap_pending_orders():
+                return None     # a resting order still exists for this instrument — not safe
+            if not self.client.is_flat():
+                return None     # strict single positions fetch: any nonzero row, any side/mode
+            fresh_price = self.price()
+            band = self.client.get_price_band()
+        except DemoError:
+            return None
+        if abs(fresh_price - original_price) > original_price * self.settings.max_entry_slippage_pct:
+            return None         # moved beyond the ORIGINAL slippage cap since the first attempt
+        instrument = self.instrument()
+        # Anchor on whichever of original/fresh price is TIGHTER for this side, never on the
+        # original price alone: a favourable move (price falling for a long, rising for a short)
+        # can breach the FRESH cap even while the original cap still nominally holds, and the
+        # old code (passing `original_price` straight into `_band_entry_price`) could then send
+        # a worse-than-fresh-cap price on the retry. long: anchor = min(original, fresh);
+        # short: anchor = max(original, fresh).
+        anchor = min(original_price, fresh_price) if side == "long" else max(original_price, fresh_price)
+        candidate = _band_entry_price(anchor, self.settings.max_entry_slippage_pct,
+                                      instrument.tick, band, side)
+        if candidate is None or candidate == original_limit_price:
+            return None         # no safe price either, or it would just repeat the first attempt
+        return candidate, band, fresh_price
 
     def _protect(self, position: FuturesPosition, order: SwapOrder,
                  stop_pct: Decimal, take_pct: Decimal, stop_only: bool = False) -> bool:

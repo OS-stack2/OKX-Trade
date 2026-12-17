@@ -258,10 +258,12 @@ def _futures_command(args: argparse.Namespace) -> int:
         return text + (f"\nNews radar brake active (bearish shock): {brake}" if brake else "")
 
     def daily_closes():
-        # Regime strategy data: public, confirmed daily candles. A public-data failure is a
-        # transient market-data error (OSError) so the trader reports ERROR and retries, never halts.
+        # Regime strategy data: public, confirmed BTC-USDT-SWAP daily candles (the regime
+        # strategy trades the swap, not spot — spot/swap daily closes can diverge). A
+        # public-data failure is a transient market-data error (OSError) so the trader
+        # reports ERROR and retries, never halts.
         try:
-            return parse_confirmed_daily_closes(public.get_daily_candles(limit=100))
+            return parse_confirmed_daily_closes(public.get_swap_daily_candles(limit=100))
         except OkxError as exc:
             raise OSError(f"дневные свечи OKX недоступны: {exc}") from exc
 

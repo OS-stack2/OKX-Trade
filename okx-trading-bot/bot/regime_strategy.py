@@ -12,10 +12,12 @@ The formula is the exact ``bot.regime_paper`` hypothesis, unchanged:
     FLAT  otherwise
 
 where ``sma_now`` is the mean of the last 50 closes and ``sma_prev`` is the
-mean of the 50 closes *ending 10 days earlier* (so their windows do not
-overlap). Only fully-confirmed daily candles are ever consulted; anything
-unconfirmed, misaligned, non-positive or non-finite is rejected rather than
-traded on.
+mean of the 50 closes *ending 10 days earlier*. The two 50-day windows DO
+overlap (by 40 of their 50 days); they differ only in the oldest 10 vs. the
+newest 10 days, which is exactly what makes ``sma_prev`` a 10-day-lagged
+trend reference for ``sma_now`` rather than an independent average. Only
+fully-confirmed daily candles are ever consulted; anything unconfirmed,
+misaligned, non-positive or non-finite is rejected rather than traded on.
 """
 
 from __future__ import annotations
