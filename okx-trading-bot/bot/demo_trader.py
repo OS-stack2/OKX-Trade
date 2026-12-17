@@ -49,6 +49,12 @@ MAX_SIGNAL_DELAY = timedelta(minutes=20)
 ORDER_NOT_FOUND_CODES = frozenset({"51603"})
 _CLIENT_ID = re.compile(r"DT[a-f0-9]{30}\Z")
 _EXCHANGE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_SCODE_RE = re.compile(r"\d{1,8}\Z")
+# OKX business codes that signal a system/transport-level condition rather than a genuine,
+# trustworthy per-order decision (e.g. 50004 "Endpoint request timeout" — OKX itself documents
+# this as "the order may or may not have been placed"): never treated as a definitive rejection
+# even when they arrive shaped exactly like one (single row, own numeric sCode).
+_AMBIGUOUS_SCODES = frozenset({"50004"})
 ZERO = Decimal(0)
 
 
@@ -142,13 +148,42 @@ class DemoTradeClient(DemoClient):
             raise OrderUncertain("Некорректный JSON в ответе на торговый запрос") from None
         if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
             raise OrderUncertain("Некорректная структура ответа на торговый запрос")
+        top_code = payload["code"]
         data = payload.get("data")
         row = data[0] if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict) else None
-        if payload["code"] == "0" and row is not None and row.get("sCode") == "0":
+        row_code = row.get("sCode") if row is not None else None
+        row_code_clean = row_code if isinstance(row_code, str) and _SCODE_RE.fullmatch(row_code) else None
+        if top_code == "0" and row is not None and row_code_clean == "0":
             return row
-        s_code = row.get("sCode") if row is not None else None
-        code = s_code if isinstance(s_code, str) and s_code else payload["code"]
-        raise DemoApiCodeError(f"OKX отклонил торговый запрос (код {code})", str(code))
+        # `row_confirmed` is True ONLY for a genuine, unambiguous, single per-order business
+        # rejection: exactly one row, with ITS OWN clean numeric sCode that is neither the
+        # success marker "0" nor a known ambiguous/system-status code (e.g. 50004, "request
+        # timeout" — OKX itself documents this as "may or may not have been processed", so it
+        # is never definitive), AND a top-level code that is EXACTLY "1" (OKX's own documented
+        # "order failed" marker). "1" is required exactly, never merely "!= 0": a top code of
+        # "2" (batch partial-success — nonsensical for a single order, since this method only
+        # ever sends one) or any malformed/non-numeric top code must never confirm a per-order
+        # rejection either, even alongside an otherwise-clean row sCode. Any of these never
+        # count as a definitive per-order rejection and fall through to OrderUncertain instead:
+        #   - no row at all (batch/malformed/empty data envelope);
+        #   - a missing/empty/non-numeric row sCode (malformed);
+        #   - row sCode == "0" (success) together with a non-zero top-level code — a direct
+        #     contradiction between the two signals, never trusted either way;
+        #   - top-level code == "0" together with a non-zero row sCode — a conflicting envelope
+        #     (the method's own success rule above requires BOTH to agree; disagreement here is
+        #     never read as "the row wins", it is read as untrustworthy);
+        #   - a known ambiguous/system-status row sCode (e.g. 50004);
+        #   - a top-level code that is anything other than the exact string "1" (e.g. "2", "50004",
+        #     or a malformed/non-numeric value) — only "1" is OKX's own documented failure marker.
+        row_confirmed = (row is not None and row_code_clean is not None and row_code_clean != "0"
+                         and row_code_clean not in _AMBIGUOUS_SCODES and top_code == "1")
+        code = row_code_clean if row_confirmed else (top_code if _SCODE_RE.fullmatch(top_code) else "ERR")
+        exc = DemoApiCodeError(f"OKX отклонил торговый запрос (код {code})", str(code))
+        exc.s_msg = row.get("sMsg") if isinstance(row, dict) and isinstance(row.get("sMsg"), str) else None
+        exc.row_confirmed = row_confirmed
+        exc.row_client_id = (row.get("clOrdId") if isinstance(row, dict)
+                             and isinstance(row.get("clOrdId"), str) else None)
+        raise exc
 
     # --- orders -----------------------------------------------------------------
     def place_market_order(self, *, client_order_id: str, side: str, size_btc: Decimal) -> str:
